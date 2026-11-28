@@ -32,6 +32,25 @@ STATE = {
     "connected": False
 }
 
+def calculate_ema_and_atr(highs, lows, closes, period=10):
+    if len(closes) < period + 2:
+        return None, None, None
+    k = 2 / (period + 1)
+    ema_vals = [closes[0]]
+    for p in closes[1:]:
+        ema_vals.append(p * k + ema_vals[-1] * (1 - k))
+
+    trs = []
+    for i in range(-period, 0):
+        tr = max(
+            highs[i] - lows[i],
+            abs(highs[i] - closes[i - 1]),
+            abs(lows[i] - closes[i - 1])
+        )
+        trs.append(tr)
+    atr_val = statistics.mean(trs)
+    return ema_vals[-1], ema_vals[-3], atr_val
+
 
 def calculate_demarker(highs, lows, period=5):
     """Розрахунок індикатора DeMarker (шкала від 0.00 до 1.00)"""
