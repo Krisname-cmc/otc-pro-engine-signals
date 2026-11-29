@@ -287,7 +287,8 @@ async def handle_status(request):
 
 
 def update_all_symbols_sync(api, symbols):
-    """Одночасно будує свічки 15s, 1m та 5m для всіх валютних пар 88%+"""
+    """Оновлює свічки 15s, 1m, 5m і повертає True, якщо надійшов хоча б один живий тік"""
+    got_fresh_tick = False
     for sym in symbols:
         try:
             ticks = api.get_realtime_ticks(sym, 5)
@@ -299,6 +300,7 @@ def update_all_symbols_sync(api, symbols):
             t_hist = STATE["ticks"].setdefault(sym, [])
             if not t_hist or t_hist[-1] != price:
                 t_hist.append(price)
+                got_fresh_tick = True
                 if len(t_hist) > 15:
                     STATE["ticks"][sym] = t_hist[-15:]
 
@@ -307,6 +309,7 @@ def update_all_symbols_sync(api, symbols):
                 hist = STATE["candles"][tf_key].setdefault(sym, [])
                 if not hist or hist[-1]["time"] < bucket:
                     hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
+                    got_fresh_tick = True
                     if len(hist) > 45:
                         STATE["candles"][tf_key][sym] = hist[-45:]
                 else:
@@ -316,10 +319,13 @@ def update_all_symbols_sync(api, symbols):
                     cur["close"] = price
         except Exception:
             continue
+    return got_fresh_tick
 
 
 async def market_worker():
     rot_idx = 0
+    last_tick_ts = time.time()
+
     while True:
         api = STATE["api"]
         if api is None or not STATE["connected"]:
@@ -337,7 +343,8 @@ async def market_worker():
                 if ok:
                     STATE["api"] = new_api
                     STATE["connected"] = True
-                    logging.info("CONNECTED TO POCKET OPTION (STABLE MULTI-TF RADAR)")
+                    last_tick_ts = time.time()
+                    logging.info("CONNECTED TO POCKET OPTION (SMART HEARTBEAT RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -376,7 +383,15 @@ async def market_worker():
             except Exception:
                 pass
 
-        await asyncio.to_thread(update_all_symbols_sync, api, top_syms)
+        got_tick = await asyncio.to_thread(update_all_symbols_sync, api, top_syms)
+        if got_tick:
+            last_tick_ts = time.time()
+        elif time.time() - last_tick_ts > 20:
+            # Якщо 20 секунд немає жодного нового тіка — сокет завис, перезапускаємо
+            logging.warning("NO TICKS FOR 20s — RECONNECTING SOCKET")
+            STATE["connected"] = False
+            continue
+
         await asyncio.sleep(0.5)
 
 async def on_startup(app):
