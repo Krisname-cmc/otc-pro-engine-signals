@@ -323,7 +323,6 @@ async def market_worker():
     while True:
         api = STATE["api"]
         if api is None or not STATE["connected"]:
-            STATE["connected"] = False
             if not PO_SSID:
                 await asyncio.sleep(5)
                 continue
@@ -338,19 +337,17 @@ async def market_worker():
                 if ok:
                     STATE["api"] = new_api
                     STATE["connected"] = True
-                    logging.info("CONNECTED TO POCKET OPTION (MULTI-TF 15s/1m/5m RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (STABLE MULTI-TF RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
+                    await asyncio.sleep(10)
+                    continue
             except Exception as e:
+                STATE["connected"] = False
                 logging.error("CONNECT ERROR: %s", e)
-
-            await asyncio.sleep(10)
-            continue
-
-        if not api.check_connect():
-            STATE["connected"] = False
-            continue
+                await asyncio.sleep(10)
+                continue
 
         try:
             raw = await asyncio.to_thread(api.get_assets)
@@ -373,21 +370,14 @@ async def market_worker():
         rot_idx = 0 if (rot_idx + 2) >= len(top_syms) else (rot_idx + 2)
 
         for sym in pair_batch:
-            if not api.check_connect():
-                STATE["connected"] = False
-                break
             try:
                 await asyncio.to_thread(api.subscribe, sym, 60)
                 await asyncio.sleep(0.1)
             except Exception:
                 pass
 
-        if not STATE["connected"]:
-            continue
-
         await asyncio.to_thread(update_all_symbols_sync, api, top_syms)
-        await asyncio.sleep(0.4)
-
+        await asyncio.sleep(0.5)
 
 async def on_startup(app):
     app["worker"] = asyncio.create_task(market_worker())
