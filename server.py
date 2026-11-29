@@ -102,24 +102,21 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     cur_bucket = candles[-1]["time"]
 
-    # 1. Вимірюємо силу поштовху (поточної або попередньої свічки) відносно середнього діапазону ATR
+    # 1. Сила поштовху (поточної або попередньої свічки) відносно середнього діапазону ATR
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
     max_impulse = max(cur_range, prev_range)
     is_strong_push = max_impulse >= (atr_val * 1.55)
 
-    # 2. Визначаємо напрямок поштовху (різке падіння чи різкий зліт)
+    # 2. Напрямок поштовху
     push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.45) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.55)
     push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.45) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.55)
 
-    # 3. Фіксуємо початок відкату по живих тіках (2 кроки розвороту від піку!)
+    # 3. Початок відкату по живих тіках (2 кроки розвороту від піку)
     tick_rebound_up = len(recent_ticks) >= 3 and (recent_ticks[-1] > recent_ticks[-2] >= recent_ticks[-3]) and (recent_ticks[-1] > lows[-1])
     tick_rebound_down = len(recent_ticks) >= 3 and (recent_ticks[-1] < recent_ticks[-2] <= recent_ticks[-3]) and (recent_ticks[-1] < highs[-1])
 
-    # BUY на відкаті вгору після сильного поштовху вниз
     buy_cond = is_strong_push and push_down and (dem3 <= 0.16) and tick_rebound_up
-
-    # SELL на відкаті вниз після сильного поштовху вгору
     sell_cond = is_strong_push and push_up and (dem3 >= 0.84) and tick_rebound_down
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
@@ -134,7 +131,6 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        # Захист від повторного дзвінка на тій самій свічці (мінімум 12 сек паузи на одну пару)
         if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
@@ -148,53 +144,6 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         }
         prev_saved = sig_store.get(sym)
         if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
-            sig_store[sym] = sig_data
-
-    return {
-        "status": "READY",
-        "price": closes[-1],
-        "dem5": round(dem5, 2),
-        "dem3": round(dem3, 2),
-        "cur_bucket": cur_bucket
-    }
-
-    prev_range = max(highs[-2] - lows[-2], 1e-9)
-    prev_lower_wick = (min(opens[-2], closes[-2]) - lows[-2]) / prev_range
-    prev_upper_wick = (highs[-2] - max(opens[-2], closes[-2])) / prev_range
-
-    strong_move = prev_range >= (atr_val * 0.30)
-
-    tick_up = len(recent_ticks) >= 2 and recent_ticks[-1] >= recent_ticks[-2]
-    tick_down = len(recent_ticks) >= 2 and recent_ticks[-1] <= recent_ticks[-2]
-
-    buy_cond = strong_move and (dem5 <= 0.20) and (prev_lower_wick >= 0.28) and (closes[-1] >= opens[-1]) and tick_up
-    sell_cond = strong_move and (dem5 >= 0.80) and (prev_upper_wick >= 0.28) and (closes[-1] <= opens[-1]) and tick_down
-
-    now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S" if tf_key == "15s" else "%H:%M")
-    sig_store = STATE["last_signals"][tf_key]
-
-    if buy_cond:
-        sig_data = {
-            "direction": "BUY",
-            "rec_exp": chosen_exp,
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
-        prev_saved = sig_store.get(sym)
-        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != "BUY":
-            sig_store[sym] = sig_data
-
-    elif sell_cond:
-        sig_data = {
-            "direction": "SELL",
-            "rec_exp": chosen_exp,
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
-        prev_saved = sig_store.get(sym)
-        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != "SELL":
             sig_store[sym] = sig_data
 
     return {
@@ -224,8 +173,6 @@ def parse_assets(raw_assets):
                 p_val = 0
             result[s_str] = {"payout": p_val, "is_open": bool(is_avail)}
     return result
-
-
 @web.middleware
 async def cors_middleware(request, handler):
     if request.method == "OPTIONS":
@@ -323,8 +270,8 @@ def update_all_symbols_sync(api, symbols):
 
 
 async def market_worker():
-    rot_idx = 0
     last_tick_ts = time.time()
+    subscribed_set = set()
 
     while True:
         api = STATE["api"]
@@ -343,8 +290,9 @@ async def market_worker():
                 if ok:
                     STATE["api"] = new_api
                     STATE["connected"] = True
+                    subscribed_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (SMART HEARTBEAT RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (CLEAN SSL RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -364,35 +312,35 @@ async def market_worker():
         except Exception:
             pass
 
-        top_syms = sorted([
+        high_92_syms = sorted([
             s for s, info in STATE["assets"].items()
-            if info.get("is_open") and info.get("payout", 0) >= 90
+            if info.get("is_open") and info.get("payout", 0) >= 92
         ])
 
-        if not top_syms:
+        if not high_92_syms:
             await asyncio.sleep(2)
             continue
 
-        pair_batch = top_syms[rot_idx:rot_idx + 2]
-        rot_idx = 0 if (rot_idx + 2) >= len(top_syms) else (rot_idx + 2)
+        # Підписуємося СУВОРО ОДИН РАЗ на кожну нову 92% пару без повторного спаму в SSL
+        for sym in high_92_syms:
+            if sym not in subscribed_set:
+                try:
+                    await asyncio.to_thread(api.subscribe, sym, 60)
+                    subscribed_set.add(sym)
+                    await asyncio.sleep(0.25)
+                except Exception:
+                    pass
 
-        for sym in pair_batch:
-            try:
-                await asyncio.to_thread(api.subscribe, sym, 60)
-                await asyncio.sleep(0.1)
-            except Exception:
-                pass
-
-        got_tick = await asyncio.to_thread(update_all_symbols_sync, api, top_syms)
+        got_tick = await asyncio.to_thread(update_all_symbols_sync, api, high_92_syms)
         if got_tick:
             last_tick_ts = time.time()
-        elif time.time() - last_tick_ts > 20:
-            # Якщо 20 секунд немає жодного нового тіка — сокет завис, перезапускаємо
-            logging.warning("NO TICKS FOR 20s — RECONNECTING SOCKET")
+        elif time.time() - last_tick_ts > 25:
+            logging.warning("NO TICKS FOR 25s — RECONNECTING SOCKET")
             STATE["connected"] = False
             continue
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.6)
+
 
 async def on_startup(app):
     app["worker"] = asyncio.create_task(market_worker())
