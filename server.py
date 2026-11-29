@@ -125,9 +125,11 @@ def analyze_pair_m1(sym, candles, recent_ticks):
 
     def pick_exp_dem(dem_val, is_buy, sec_val):
         extreme = dem_val if is_buy else (1.0 - dem_val)
-        if extreme <= 0.08 and sec_val <= 8:
+        if extreme <= 0.05 and sec_val <= 5:
+            return "3s"
+        if extreme <= 0.09 and sec_val <= 10:
             return "15s"
-        if extreme <= 0.14 and sec_val <= 13:
+        if extreme <= 0.14 and sec_val <= 14:
             return "30s"
         return "1m"
 
