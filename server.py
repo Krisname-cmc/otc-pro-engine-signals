@@ -23,14 +23,21 @@ FIAT_AND_METALS = {
     "XAU", "XAG", "XPT", "XPD"
 }
 
+TF_SECONDS = {
+    "15s": 15,
+    "1m": 60,
+    "5m": 300
+}
+
 STATE = {
     "api": None,
     "assets": {},
-    "candles": {},
+    "candles": {"15s": {}, "1m": {}, "5m": {}},
     "ticks": {},
-    "last_signals": {},
+    "last_signals": {"15s": {}, "1m": {}, "5m": {}},
     "connected": False
 }
+
 
 def calculate_ema_and_atr(highs, lows, closes, period=10):
     if len(closes) < period + 2:
@@ -53,7 +60,6 @@ def calculate_ema_and_atr(highs, lows, closes, period=10):
 
 
 def calculate_demarker(highs, lows, period=5):
-    """Розрахунок індикатора DeMarker (шкала від 0.00 до 1.00)"""
     if len(highs) < period + 2:
         return None
     de_max, de_min = [], []
@@ -71,13 +77,16 @@ def calculate_demarker(highs, lows, period=5):
     return sum_max / denom
 
 
-def analyze_pair_m1(sym, candles, recent_ticks):
-    """M1 Відбій на відкритті свічки: DeMarker(5) + Тінь виснаження + ATR -> 15s / 30s / 1m"""
-    if not candles or len(candles) < 12:
+def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
+    """Універсальний аналіз відбою на старті свічки (DeMarker 5 + Тінь + ATR) під обраний TF і EXP"""
+    tf_sec = TF_SECONDS.get(tf_key, 60)
+    needed_bars = 10
+
+    if not candles or len(candles) < needed_bars:
         return {
             "status": "WARMING",
             "collected": len(candles),
-            "needed": 12,
+            "needed": needed_bars,
             "price": round(recent_ticks[-1], 5) if recent_ticks else None
         }
 
@@ -86,7 +95,7 @@ def analyze_pair_m1(sym, candles, recent_ticks):
     lows = [float(x["low"]) for x in candles]
     closes = [float(x["close"]) for x in candles]
 
-    ema_now, ema_prev, atr_val = calculate_ema_and_atr(highs, lows, closes, period=10)
+    ema_now, ema_prev, atr_val = calculate_ema_and_atr(highs, lows, closes, period=8)
     dem5 = calculate_demarker(highs, lows, period=5)
     dem3 = calculate_demarker(highs, lows, period=3)
 
@@ -94,15 +103,15 @@ def analyze_pair_m1(sym, candles, recent_ticks):
         return {"status": "SCAN", "price": closes[-1]}
 
     cur_bucket = candles[-1]["time"]
-    sec_in_1m = int(time.time()) % 60
+    sec_in_bar = int(time.time()) % tf_sec
+    entry_window = max(5, int(tf_sec * 0.35))  # Перші 35% часу нової свічки (наприклад, перші 5с для 15s, 21с для 1m)
 
-    # Вхід тільки у перші 18 секунд нової свічки
-    if sec_in_1m > 18:
+    if sec_in_bar > entry_window:
         return {
             "status": "READY",
             "price": closes[-1],
-            "rsi": round(dem5, 2),
-            "cci": round(dem3, 2),
+            "dem5": round(dem5, 2),
+            "dem3": round(dem3, 2),
             "cur_bucket": cur_bucket
         }
 
@@ -110,123 +119,49 @@ def analyze_pair_m1(sym, candles, recent_ticks):
     prev_lower_wick = (min(opens[-2], closes[-2]) - lows[-2]) / prev_range
     prev_upper_wick = (highs[-2] - max(opens[-2], closes[-2])) / prev_range
 
-    strong_move = prev_range >= (atr_val * 0.35)
+    strong_move = prev_range >= (atr_val * 0.30)
 
-    tick_up = len(recent_ticks) >= 2 and recent_ticks[-1] > recent_ticks[-2]
-    tick_down = len(recent_ticks) >= 2 and recent_ticks[-1] < recent_ticks[-2]
+    tick_up = len(recent_ticks) >= 2 and recent_ticks[-1] >= recent_ticks[-2]
+    tick_down = len(recent_ticks) >= 2 and recent_ticks[-1] <= recent_ticks[-2]
 
-    # BUY: DeMarker(5) у зоні перепроданості (<= 0.18), є нижня тінь відкупу >= 30%, нова свічка росте
-    buy_cond = strong_move and (dem5 <= 0.18) and (prev_lower_wick >= 0.30) and (closes[-1] >= opens[-1]) and tick_up
+    buy_cond = strong_move and (dem5 <= 0.20) and (prev_lower_wick >= 0.28) and (closes[-1] >= opens[-1]) and tick_up
+    sell_cond = strong_move and (dem5 >= 0.80) and (prev_upper_wick >= 0.28) and (closes[-1] <= opens[-1]) and tick_down
 
-    # SELL: DeMarker(5) у зоні перекупленості (>= 0.82), є верхня тінь тиску >= 30%, нова свічка падає
-    sell_cond = strong_move and (dem5 >= 0.82) and (prev_upper_wick >= 0.30) and (closes[-1] <= opens[-1]) and tick_down
-
-    now_str = datetime.now(KYIV_TZ).strftime("%H:%M")
-
-    def pick_exp_dem(dem_val, is_buy, sec_val):
-        extreme = dem_val if is_buy else (1.0 - dem_val)
-        if extreme <= 0.05 and sec_val <= 5:
-            return "3s"
-        if extreme <= 0.09 and sec_val <= 10:
-            return "15s"
-        if extreme <= 0.14 and sec_val <= 14:
-            return "30s"
-        return "1m"
+    now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S" if tf_key == "15s" else "%H:%M")
+    sig_store = STATE["last_signals"][tf_key]
 
     if buy_cond:
-        rec_exp = pick_exp_dem(dem5, True, sec_in_1m)
         sig_data = {
             "direction": "BUY",
-            "rec_exp": rec_exp,
+            "rec_exp": chosen_exp,
             "time": now_str,
             "bucket": cur_bucket,
             "ts": time.time()
         }
-        prev_saved = STATE["last_signals"].get(sym)
+        prev_saved = sig_store.get(sym)
         if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != "BUY":
-            STATE["last_signals"][sym] = sig_data
+            sig_store[sym] = sig_data
 
     elif sell_cond:
-        rec_exp = pick_exp_dem(dem5, False, sec_in_1m)
         sig_data = {
             "direction": "SELL",
-            "rec_exp": rec_exp,
+            "rec_exp": chosen_exp,
             "time": now_str,
             "bucket": cur_bucket,
             "ts": time.time()
         }
-        prev_saved = STATE["last_signals"].get(sym)
+        prev_saved = sig_store.get(sym)
         if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != "SELL":
-            STATE["last_signals"][sym] = sig_data
+            sig_store[sym] = sig_data
 
     return {
         "status": "READY",
         "price": closes[-1],
-        "rsi": round(dem5, 2),
-        "cci": round(dem3, 2),
+        "dem5": round(dem5, 2),
+        "dem3": round(dem3, 2),
         "cur_bucket": cur_bucket
     }
 
-    # 2. Перевіряємо тінь відскоку на щойно закритій свічці (candles[-2])
-    prev_range = max(highs[-2] - lows[-2], 1e-9)
-    prev_lower_wick = (min(opens[-2], closes[-2]) - lows[-2]) / prev_range
-    prev_upper_wick = (highs[-2] - max(opens[-2], closes[-2])) / prev_range
-
-    # Відсікаємо мікро-свічки (менше 40% від середньої волатильності ATR)
-    strong_move = prev_range >= (atr_val * 0.4)
-
-    tick_up = len(recent_ticks) >= 2 and recent_ticks[-1] > recent_ticks[-2]
-    tick_down = len(recent_ticks) >= 2 and recent_ticks[-1] < recent_ticks[-2]
-
-    # BUY на відскоку: різке падіння (RSI4 <= 25), знизу утворилася тінь викупу >= 32%, нова свічка пішла вгору
-    buy_cond = strong_move and (rsi4 <= 25) and (prev_lower_wick >= 0.32) and (closes[-1] >= opens[-1]) and tick_up
-
-    # SELL на відскоку: різкий ріст (RSI4 >= 75), зверху утворилася тінь тиску >= 32%, нова свічка пішла вниз
-    sell_cond = strong_move and (rsi4 >= 75) and (prev_upper_wick >= 0.32) and (closes[-1] <= opens[-1]) and tick_down
-
-    now_str = datetime.now(KYIV_TZ).strftime("%H:%M")
-
-    def pick_exp_bounce(rsi4_val, is_buy, sec_val):
-        extreme = rsi4_val if is_buy else (100 - rsi4_val)
-        if extreme <= 12 and sec_val <= 8:
-            return "15s"
-        if extreme <= 20 and sec_val <= 13:
-            return "30s"
-        return "1m"
-
-    if buy_cond:
-        rec_exp = pick_exp_bounce(rsi4, True, sec_in_1m)
-        sig_data = {
-            "direction": "BUY",
-            "rec_exp": rec_exp,
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
-        prev_saved = STATE["last_signals"].get(sym)
-        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != "BUY":
-            STATE["last_signals"][sym] = sig_data
-
-    elif sell_cond:
-        rec_exp = pick_exp_bounce(rsi4, False, sec_in_1m)
-        sig_data = {
-            "direction": "SELL",
-            "rec_exp": rec_exp,
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
-        prev_saved = STATE["last_signals"].get(sym)
-        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != "SELL":
-            STATE["last_signals"][sym] = sig_data
-
-    return {
-        "status": "READY",
-        "price": closes[-1],
-        "rsi": round(rsi4, 1),
-        "cci": round(rsi6, 1),
-        "cur_bucket": cur_bucket
-    }
 
 def parse_assets(raw_assets):
     result = {}
@@ -261,13 +196,23 @@ async def cors_middleware(request, handler):
 
 
 async def handle_status(request):
+    tf_key = request.query.get("tf", "15s").strip()
+    if tf_key not in TF_SECONDS:
+        tf_key = "15s"
+    chosen_exp = request.query.get("exp", "3s").strip() or "3s"
+
     rows = []
+    tf_candles_map = STATE["candles"][tf_key]
+    tf_signals_map = STATE["last_signals"][tf_key]
+
     for sym, info in STATE["assets"].items():
         if info.get("is_open") and info.get("payout", 0) >= 92:
-            c_list = STATE["candles"].get(sym, [])
+            c_list = tf_candles_map.get(sym, [])
             t_list = STATE["ticks"].get(sym, [])
-            res = analyze_pair_m1(sym, c_list, t_list)
-            last_sig = STATE["last_signals"].get(sym)
+            res = analyze_pair_tf(sym, tf_key, c_list, t_list, chosen_exp)
+            last_sig = tf_signals_map.get(sym)
+            if last_sig:
+                last_sig = {**last_sig, "rec_exp": chosen_exp}
             is_fresh = bool(last_sig and res.get("cur_bucket") == last_sig.get("bucket"))
             rows.append({
                 "symbol": sym,
@@ -291,13 +236,15 @@ async def handle_status(request):
 
     return web.json_response({
         "connected": STATE["connected"],
+        "tf": tf_key,
+        "exp": chosen_exp,
         "time": datetime.now(KYIV_TZ).strftime("%H:%M:%S"),
         "rows": rows
     })
 
 
 def update_all_symbols_sync(api, symbols):
-    """Оновлює тіки та M1 свічки (60 сек) для всіх пар в одному потоці"""
+    """Одночасно будує свічки 15s, 1m та 5m для всіх валютних пар 88%+"""
     for sym in symbols:
         try:
             ticks = api.get_realtime_ticks(sym, 5)
@@ -312,22 +259,24 @@ def update_all_symbols_sync(api, symbols):
                 if len(t_hist) > 15:
                     STATE["ticks"][sym] = t_hist[-15:]
 
-            bucket = int(ts // 60) * 60
-            hist = STATE["candles"].setdefault(sym, [])
-            if not hist or hist[-1]["time"] < bucket:
-                hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
-                if len(hist) > 50:
-                    STATE["candles"][sym] = hist[-50:]
-            else:
-                cur = hist[-1]
-                cur["high"] = max(cur["high"], price)
-                cur["low"] = min(cur["low"], price)
-                cur["close"] = price
+            for tf_key, sec in TF_SECONDS.items():
+                bucket = int(ts // sec) * sec
+                hist = STATE["candles"][tf_key].setdefault(sym, [])
+                if not hist or hist[-1]["time"] < bucket:
+                    hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
+                    if len(hist) > 45:
+                        STATE["candles"][tf_key][sym] = hist[-45:]
+                else:
+                    cur = hist[-1]
+                    cur["high"] = max(cur["high"], price)
+                    cur["low"] = min(cur["low"], price)
+                    cur["close"] = price
         except Exception:
             continue
 
 
 async def market_worker():
+    rot_idx = 0
     while True:
         api = STATE["api"]
         if api is None or not STATE["connected"]:
@@ -346,8 +295,7 @@ async def market_worker():
                 if ok:
                     STATE["api"] = new_api
                     STATE["connected"] = True
-                    STATE["subscribed"] = set()
-                    logging.info("CONNECTED TO POCKET OPTION (M1 TREND 92% RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (MULTI-TF 15s/1m/5m RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -369,33 +317,33 @@ async def market_worker():
         except Exception:
             pass
 
-        top_88_syms = sorted([
+        top_syms = sorted([
             s for s, info in STATE["assets"].items()
-            if info.get("is_open") and info.get("payout", 0) >= 88
+            if info.get("is_open") and info.get("payout", 0) >= 90
         ])
 
-        if not top_88_syms:
+        if not top_syms:
             await asyncio.sleep(2)
             continue
 
-        sub_set = STATE.setdefault("subscribed", set())
-        for sym in top_88_syms:
+        pair_batch = top_syms[rot_idx:rot_idx + 2]
+        rot_idx = 0 if (rot_idx + 2) >= len(top_syms) else (rot_idx + 2)
+
+        for sym in pair_batch:
             if not api.check_connect():
                 STATE["connected"] = False
                 break
-            if sym not in sub_set:
-                try:
-                    await asyncio.to_thread(api.subscribe, sym, 60)
-                    sub_set.add(sym)
-                    await asyncio.sleep(0.12)
-                except Exception:
-                    pass
+            try:
+                await asyncio.to_thread(api.subscribe, sym, 60)
+                await asyncio.sleep(0.1)
+            except Exception:
+                pass
 
         if not STATE["connected"]:
             continue
 
-        await asyncio.to_thread(update_all_symbols_sync, api, top_88_syms)
-        await asyncio.sleep(0.8)
+        await asyncio.to_thread(update_all_symbols_sync, api, top_syms)
+        await asyncio.sleep(0.4)
 
 
 async def on_startup(app):
@@ -411,7 +359,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info("M1 RADAR 92% ENGINE RUNNING ON PORT %s", PORT)
+    logging.info("MULTI-TF RADAR RUNNING ON PORT %s", PORT)
     while True:
         await asyncio.sleep(3600)
 
