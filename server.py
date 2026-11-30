@@ -78,7 +78,7 @@ def calculate_demarker(highs, lows, period=5):
 
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Збалансований детектор відкату після сильного поштовху (Spike + Reversal Tick) для 3s / 15s / 30s"""
+    """Покращений детектор відкату (3s): Поштовх + Відхід від піку + Захист від 3-свічкового потяга"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
@@ -102,24 +102,27 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     cur_bucket = candles[-1]["time"]
 
-    # 1. Вимірюємо силу поштовху (поточної або попередньої свічки) відносно ATR
-    cur_range = highs[-1] - lows[-1]
-    prev_range = highs[-2] - lows[-2]
-    is_strong_push = max(cur_range, prev_range) >= (atr_val * 1.15)
+    # 1. Захист від безвідкатного потяга: якщо 3 останні закриті свічки поспіль в один бік — не ліземо проти тренду!
+    three_red = (closes[-2] < opens[-2]) and (closes[-3] < opens[-3]) and (closes[-4] < opens[-4])
+    three_green = (closes[-2] > opens[-2]) and (closes[-3] > opens[-3]) and (closes[-4] > opens[-4])
 
-    # 2. Напрямок поштовху (різкий рух вниз або вгору)
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
+    # 2. Сила поштовху (1.20 * ATR)
+    cur_range = max(highs[-1] - lows[-1], 1e-9)
+    prev_range = max(highs[-2] - lows[-2], 1e-9)
+    is_strong_push = max(cur_range, prev_range) >= (atr_val * 1.20)
 
-    # 3. Миттєвий початок відкату по живому тіку
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.15) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.20)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.15) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.20)
+
+    # 3. Підтвердження, що ціна вже відскочила від дна/вершини щонайменше на 18% від діапазону свічки
+    bounce_off_low = (closes[-1] - min(lows[-1], lows[-2])) >= (max(cur_range, prev_range) * 0.18)
+    bounce_off_high = (max(highs[-1], highs[-2]) - closes[-1]) >= (max(cur_range, prev_range) * 0.18)
+
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    # BUY на відкаті вгору після поштовху вниз
-    buy_cond = is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
-
-    # SELL на відкаті вниз після поштовху вгору
-    sell_cond = is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
+    buy_cond = (not three_red) and is_strong_push and push_down and bounce_off_low and (dem3 <= 0.24) and tick_rebound_up
+    sell_cond = (not three_green) and is_strong_push and push_up and bounce_off_high and (dem3 >= 0.76) and tick_rebound_down
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
@@ -133,7 +136,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
     elif sell_cond:
@@ -145,7 +148,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
     return {
@@ -155,7 +158,6 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         "dem3": round(dem3, 2),
         "cur_bucket": cur_bucket
     }
-
 
 def parse_assets(raw_assets):
     result = {}
