@@ -78,7 +78,7 @@ def calculate_demarker(highs, lows, period=5):
 
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Еталонний швидкий детектор відкату (77.8% / 108+): поштовх 1.15 ATR + DeMarker(3) + 1-й тік розвороту"""
+    """Подвійний радар: 1) ⚡ Швидкий ІМПУЛЬС (CALL/PUT за рухом) + 2) ↩️ ВІДКАТ після поштовху"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
@@ -101,49 +101,48 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         return {"status": "SCAN", "price": closes[-1]}
 
     cur_bucket = candles[-1]["time"]
-
-    # 1. Сила поштовху (1.15 * ATR)
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
-    is_strong_push = max(cur_range, prev_range) >= (atr_val * 1.15)
 
-    # 2. Напрямок поштовху
+    # --- РЕЖИМ 1: ⚡ ШВИДКИЙ ІМПУЛЬС (CALL / PUT за ходом пробою) ---
+    # 3 тіки поспіль летять в один бік + ціна пробиває максимум/мінімум попередніх 4 свічок + тренд EMA(8)
+    ticks_3_up = len(recent_ticks) >= 3 and (recent_ticks[-1] > recent_ticks[-2] > recent_ticks[-3])
+    ticks_3_down = len(recent_ticks) >= 3 and (recent_ticks[-1] < recent_ticks[-2] < recent_ticks[-3])
+
+    breakout_up = closes[-1] > max(highs[-5:-1]) and (closes[-1] > ema_now) and (ema_now > ema_prev)
+    breakout_down = closes[-1] < min(lows[-5:-1]) and (closes[-1] < ema_now) and (ema_now < ema_prev)
+
+    impulse_call = ticks_3_up and breakout_up and (cur_range >= atr_val * 0.75) and (0.55 <= dem5 <= 0.88)
+    impulse_put = ticks_3_down and breakout_down and (cur_range >= atr_val * 0.75) and (0.12 <= dem5 <= 0.45)
+
+    # --- РЕЖИМ 2: ↩️ ВІДКАТ ПІСЛЯ СИЛЬНОГО ПОШТОВХУ (еталонна формула) ---
+    is_strong_push = max(cur_range, prev_range) >= (atr_val * 1.15)
     push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
     push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
 
-    # 3. Миттєвий 1-й тік відкату (без затримок!)
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    buy_cond = is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
-    sell_cond = is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
+    rebound_buy = (not impulse_put) and is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
+    rebound_sell = (not impulse_call) and is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
 
-    if buy_cond:
-        sig_data = {
-            "direction": "BUY",
-            "rec_exp": chosen_exp,
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
-        prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
-            sig_store[sym] = sig_data
+    new_sig = None
+    if impulse_call:
+        new_sig = {"direction": "BUY", "kind": "⚡ CALL", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif impulse_put:
+        new_sig = {"direction": "SELL", "kind": "⚡ PUT", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif rebound_buy:
+        new_sig = {"direction": "BUY", "kind": "↩️ ВІДКАТ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif rebound_sell:
+        new_sig = {"direction": "SELL", "kind": "↩️ ВІДКАТ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
 
-    elif sell_cond:
-        sig_data = {
-            "direction": "SELL",
-            "rec_exp": chosen_exp,
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
+    if new_sig:
         prev_saved = sig_store.get(sym)
         if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
-            sig_store[sym] = sig_data
+            sig_store[sym] = new_sig
 
     return {
         "status": "READY",
