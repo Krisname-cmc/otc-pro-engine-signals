@@ -271,6 +271,11 @@ async def market_worker():
     subscribed_set = set()
 
     while True:
+        # 1. Сторожовий таймер: якщо 70 сек немає жодного тіка — Railway сам чисто перезапустить контейнер за 5 сек
+        if time.time() - last_tick_ts > 70:
+            logging.error("WATCHDOG: NO TICKS FOR 70s — AUTO-RESTARTING CONTAINER")
+            os._exit(1)
+
         api = STATE["api"]
         if api is None or not STATE["connected"]:
             if not PO_SSID:
@@ -279,41 +284,44 @@ async def market_worker():
             try:
                 if api is not None:
                     try:
-                        await asyncio.to_thread(api.disconnect_websocket)
+                        await asyncio.wait_for(asyncio.to_thread(api.disconnect_websocket), timeout=4.0)
                     except Exception:
                         pass
                 new_api = PocketOption(PO_SSID)
-                ok, err = await asyncio.to_thread(new_api.connect)
+                ok, err = await asyncio.wait_for(asyncio.to_thread(new_api.connect), timeout=12.0)
                 if ok:
                     STATE["api"] = new_api
                     STATE["connected"] = True
                     subscribed_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (CLEAN SSL RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (AUTO-HEALING RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
-                    await asyncio.sleep(10)
+                    await asyncio.sleep(8)
                     continue
             except Exception as e:
                 STATE["connected"] = False
-                logging.error("CONNECT ERROR: %s", e)
-                await asyncio.sleep(10)
+                logging.error("CONNECT TIMEOUT/ERROR: %s", e)
+                await asyncio.sleep(8)
                 continue
 
+        # 2. Оновлення каталогу активів із жорстким таймаутом 6 сек (захист від зависання)
         try:
-            # Примусово запитуємо свіжий каталог активів без кешування
             if hasattr(api, "update_assets"):
-                await asyncio.to_thread(api.update_assets)
-            raw = await asyncio.to_thread(api.get_assets)
+                await asyncio.wait_for(asyncio.to_thread(api.update_assets), timeout=6.0)
+            raw = await asyncio.wait_for(asyncio.to_thread(api.get_assets), timeout=5.0)
             parsed = parse_assets(raw)
             if parsed:
                 STATE["assets"] = parsed
-                # Очищаємо старі сигнали для пар, де виплата вже впала нижче 92%
                 for tf_k in TF_SECONDS:
                     for s_sym in list(STATE["last_signals"][tf_k].keys()):
                         if parsed.get(s_sym, {}).get("payout", 0) < 92:
                             STATE["last_signals"][tf_k].pop(s_sym, None)
+        except asyncio.TimeoutError:
+            logging.warning("ASSETS TIMEOUT — RESETTING SOCKET")
+            STATE["connected"] = False
+            continue
         except Exception:
             pass
 
@@ -326,21 +334,30 @@ async def market_worker():
             await asyncio.sleep(2)
             continue
 
-        # Підписуємося СУВОРО ОДИН РАЗ на кожну нову 92% пару без повторного спаму в SSL
+        # 3. Одноразова підписка з таймаутом на кожну нову 92% пару
         for sym in high_92_syms:
             if sym not in subscribed_set:
                 try:
-                    await asyncio.to_thread(api.subscribe, sym, 60)
+                    await asyncio.wait_for(asyncio.to_thread(api.subscribe, sym, 60), timeout=4.0)
                     subscribed_set.add(sym)
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.2)
                 except Exception:
                     pass
 
-        got_tick = await asyncio.to_thread(update_all_symbols_sync, api, high_92_syms)
-        if got_tick:
-            last_tick_ts = time.time()
-        elif time.time() - last_tick_ts > 25:
-            logging.warning("NO TICKS FOR 25s — RECONNECTING SOCKET")
+        # 4. Зчитування свічок із захистом від зависання потоку (таймаут 8 сек)
+        try:
+            got_tick = await asyncio.wait_for(
+                asyncio.to_thread(update_all_symbols_sync, api, high_92_syms),
+                timeout=8.0
+            )
+            if got_tick:
+                last_tick_ts = time.time()
+            elif time.time() - last_tick_ts > 22:
+                logging.warning("NO TICKS FOR 22s — RECONNECTING SOCKET")
+                STATE["connected"] = False
+                continue
+        except asyncio.TimeoutError:
+            logging.warning("TICKS READ TIMEOUT — RECONNECTING SOCKET")
             STATE["connected"] = False
             continue
 
