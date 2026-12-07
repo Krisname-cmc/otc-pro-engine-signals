@@ -369,16 +369,13 @@ async def market_worker():
             parsed = parse_assets(raw)
             if parsed:
                 STATE["assets"] = parsed
-                for tf_k in TF_SECONDS:
-                    for s_sym in list(STATE["last_signals"][tf_k].keys()):
-                        if parsed.get(s_sym, {}).get("payout", 0) < 90:
-                            STATE["last_signals"][tf_k].pop(s_sym, None)
         except Exception:
             pass
 
+        # У фоні збираємо свічки для всіх відкритих пар від 75%+, щоб при підйомі до 90%+ вони вже були готові!
         active_syms = sorted([
             s for s, info in STATE["assets"].items()
-            if info.get("is_open") and info.get("payout", 0) >= 90
+            if info.get("is_open") and info.get("payout", 0) >= 75
         ])
 
         if not active_syms:
