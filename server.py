@@ -253,35 +253,55 @@ async def handle_status(request):
     })
 
 def fetch_initial_history_sync(api, sym):
-    """Миттєво завантажує 25 попередніх свічок з історії брокера для 1m, 5m, 10m, 15m"""
+    """Миттєво завантажує 20 попередніх свічок з історії брокера (підтримує всі формати ключів)"""
     try:
-        # Завантажуємо 350 хвилинних свічок з сервера брокера, щоб миттєво зібрати історію для всіх ТФ (1m, 5m, 10m, 15m)
-        raw_m1 = api.get_candles(sym, 60, 350)
+        time.sleep(0.8)  # Даємо брокеру 0.8с, щоб віддати пакет історичних свічок після subscribe
+        raw_m1 = None
+        if hasattr(api, "get_candles"):
+            raw_m1 = api.get_candles(sym, 60, 350)
+
+        # Якщо get_candles повернув пусто, перевіряємо внутрішній словник свічок клієнта
+        if not raw_m1 and hasattr(api, "candles") and isinstance(api.candles, dict):
+            raw_m1 = api.candles.get(sym) or api.candles.get(f"{sym}_60")
+
+        if isinstance(raw_m1, dict):
+            raw_m1 = list(raw_m1.values())
+
         if not raw_m1 or not isinstance(raw_m1, list):
+            logging.info("History empty for %s (type=%s)", sym, type(raw_m1).__name__)
             return False
 
         parsed_m1 = []
         for item in raw_m1:
             if isinstance(item, dict):
-                t_val = int(item.get("time", 0))
-                o_val = float(item.get("open", 0))
-                h_val = float(item.get("high", 0))
-                l_val = float(item.get("low", 0))
-                c_val = float(item.get("close", 0))
+                t_val = int(item.get("time") or item.get("timestamp") or item.get("ts") or item.get("at") or 0)
+                if t_val > 10**11:  # Якщо час у мілісекундах — переводимо в секунди
+                    t_val = t_val // 1000
+                o_val = float(item.get("open") or item.get("o") or 0)
+                h_val = float(item.get("high") or item.get("h") or 0)
+                l_val = float(item.get("low") or item.get("l") or 0)
+                c_val = float(item.get("close") or item.get("c") or 0)
             elif isinstance(item, (list, tuple)) and len(item) >= 5:
                 t_val = int(item[0])
+                if t_val > 10**11:
+                    t_val = t_val // 1000
                 o_val, c_val, h_val, l_val = float(item[1]), float(item[2]), float(item[3]), float(item[4])
             else:
                 continue
+
             if t_val > 0 and c_val > 0:
+                if h_val <= 0:
+                    h_val = max(o_val, c_val)
+                if l_val <= 0:
+                    l_val = min(o_val, c_val)
                 parsed_m1.append({"time": t_val, "open": o_val, "high": h_val, "low": l_val, "close": c_val})
 
         if len(parsed_m1) < 20:
+            logging.info("History too short for %s: %s bars", sym, len(parsed_m1))
             return False
 
         parsed_m1.sort(key=lambda x: x["time"])
 
-        # Агрегуємо історію для кожного таймфрейму (беремо останні 20 закритих свічок)
         for tf_key, sec in TF_SECONDS.items():
             buckets = {}
             for bar in parsed_m1:
@@ -301,12 +321,11 @@ def fetch_initial_history_sync(api, sym):
                     cur["close"] = bar["close"]
 
             sorted_bars = [buckets[k] for k in sorted(buckets.keys())]
-            # Залишаємо рівно 20 попередніх свічок, щоб наступні 2 живі свічки довели лічильник до 22!
             if len(sorted_bars) >= 20:
                 STATE["candles"][tf_key][sym] = sorted_bars[-20:]
         return True
     except Exception as e:
-        logging.warning("History preload skipped for %s: %s", sym, e)
+        logging.warning("History preload error for %s: %s", sym, e)
         return False
 
 def update_all_symbols_sync(api, symbols):
