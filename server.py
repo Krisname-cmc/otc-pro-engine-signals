@@ -78,7 +78,7 @@ def calculate_demarker(highs, lows, period=5):
 
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Детектор відкату після сильного поштовху (Spike + Reversal Tick) для швидких 3s / 15s входів"""
+    """Збалансований детектор відкату після сильного поштовху (Spike + Reversal Tick) для 3s / 15s / 30s"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
@@ -102,22 +102,24 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     cur_bucket = candles[-1]["time"]
 
-    # 1. Сила поштовху (поточної або попередньої свічки) відносно середнього діапазону ATR
+    # 1. Вимірюємо силу поштовху (поточної або попередньої свічки) відносно ATR
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
-    max_impulse = max(cur_range, prev_range)
-    is_strong_push = max_impulse >= (atr_val * 1.55)
+    is_strong_push = max(cur_range, prev_range) >= (atr_val * 1.15)
 
-    # 2. Напрямок поштовху
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.45) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.55)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.45) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.55)
+    # 2. Напрямок поштовху (різкий рух вниз або вгору)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
 
-    # 3. Початок відкату по живих тіках (2 кроки розвороту від піку)
-    tick_rebound_up = len(recent_ticks) >= 3 and (recent_ticks[-1] > recent_ticks[-2] >= recent_ticks[-3]) and (recent_ticks[-1] > lows[-1])
-    tick_rebound_down = len(recent_ticks) >= 3 and (recent_ticks[-1] < recent_ticks[-2] <= recent_ticks[-3]) and (recent_ticks[-1] < highs[-1])
+    # 3. Миттєвий початок відкату по живому тіку
+    tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
+    tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    buy_cond = is_strong_push and push_down and (dem3 <= 0.16) and tick_rebound_up
-    sell_cond = is_strong_push and push_up and (dem3 >= 0.84) and tick_rebound_down
+    # BUY на відкаті вгору після поштовху вниз
+    buy_cond = is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
+
+    # SELL на відкаті вниз після поштовху вгору
+    sell_cond = is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
@@ -131,7 +133,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
     elif sell_cond:
@@ -143,7 +145,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
     return {
