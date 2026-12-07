@@ -92,7 +92,7 @@ def calculate_adx(highs, lows, closes, period=6):
     return adx_now, adx_prev, p_di_last, m_di_last
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Чистий аналіз на 14 свічках: EMA(10) + ADX(6) + Рівні підтримки/опору"""
+    """Збалансований аналіз на 14 свічках: EMA(10) + ADX(6) + Рівні підтримки/опору без зайвих блокувань"""
     needed_bars = 14
     if not candles or len(candles) < needed_bars:
         return {
@@ -114,18 +114,55 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         return {"status": "SCAN", "price": closes[-1]}
 
     cur_bucket = candles[-1]["time"]
-    tf_sec = TF_SECONDS.get(tf_key, 60)
-    sec_in_bar = int(time.time()) % tf_sec
 
-    # Для 1m вхід суворо у перші 14 секунд нової свічки
-    if tf_key == "1m" and sec_in_bar > 14:
-        return {
-            "status": "READY",
-            "price": closes[-1],
-            "adx": round(adx_now, 1),
-            "di_diff": round(plus_di - minus_di, 1),
-            "cur_bucket": cur_bucket
-        }
+    # Рівні підтримки та опору по останніх 10 закритих свічках
+    res_line = max(highs[-11:-1])
+    sup_line = min(lows[-11:-1])
+
+    trend_up = (closes[-1] > ema_now) and (ema_now >= ema_prev)
+    trend_down = (closes[-1] < ema_now) and (ema_now <= ema_prev)
+
+    tick_up = len(recent_ticks) >= 2 and (recent_ticks[-1] >= recent_ticks[-2])
+    tick_down = len(recent_ticks) >= 2 and (recent_ticks[-1] <= recent_ticks[-2])
+
+    # Тіні поточної або попередньої свічки для підтвердження відбою
+    bar_range = max(highs[-1] - lows[-1], 1e-9)
+    lower_wick = (min(opens[-1], closes[-1]) - lows[-1]) / bar_range
+    upper_wick = (highs[-1] - max(opens[-1], closes[-1])) / bar_range
+
+    # 1. Пробій рівня за впевненим трендом (ADX >= 18)
+    strong_trend_buy = trend_up and (adx_now >= 18) and (plus_di > minus_di) and (closes[-1] > res_line) and tick_up
+    strong_trend_sell = trend_down and (adx_now >= 18) and (minus_di > plus_di) and (closes[-1] < sup_line) and tick_down
+
+    # 2. Відбій від рівня підтримки/опору з тінню >= 20%
+    bounce_buy = (not trend_down) and (lows[-1] <= sup_line) and (lower_wick >= 0.20) and (closes[-1] >= opens[-1]) and tick_up
+    bounce_sell = (not trend_up) and (highs[-1] >= res_line) and (upper_wick >= 0.20) and (closes[-1] <= opens[-1]) and tick_down
+
+    now_str = datetime.now(KYIV_TZ).strftime("%H:%M")
+    sig_store = STATE["last_signals"][tf_key]
+
+    new_sig = None
+    if strong_trend_buy:
+        new_sig = {"direction": "BUY", "kind": "📈 ТРЕНД", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif strong_trend_sell:
+        new_sig = {"direction": "SELL", "kind": "📉 ТРЕНД", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif bounce_buy:
+        new_sig = {"direction": "BUY", "kind": "🛡️ РІВЕНЬ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif bounce_sell:
+        new_sig = {"direction": "SELL", "kind": "🛡️ РІВЕНЬ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+
+    if new_sig:
+        prev_saved = sig_store.get(sym)
+        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != new_sig["direction"]:
+            sig_store[sym] = new_sig
+
+    return {
+        "status": "READY",
+        "price": closes[-1],
+        "adx": round(adx_now, 1),
+        "di_diff": round(plus_di - minus_di, 1),
+        "cur_bucket": cur_bucket
+    }
 
     # Рівні підтримки та опору по попередніх 10 закритих свічках
     res_line = max(highs[-12:-2])
