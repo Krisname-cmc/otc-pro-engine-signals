@@ -78,7 +78,7 @@ def calculate_demarker(highs, lows, period=5):
 
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Подвійний радар: 1) ⚡ Швидкий ІМПУЛЬС (CALL/PUT за рухом) + 2) ↩️ ВІДКАТ після поштовху"""
+    """Детектор відкату після сильного поштовху (Spike + Reversal Tick) для швидких 3s / 15s входів"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
@@ -101,52 +101,50 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         return {"status": "SCAN", "price": closes[-1]}
 
     cur_bucket = candles[-1]["time"]
+
+    # 1. Сила поштовху (поточної або попередньої свічки) відносно середнього діапазону ATR
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
+    max_impulse = max(cur_range, prev_range)
+    is_strong_push = max_impulse >= (atr_val * 1.55)
 
-    # --- РЕЖИМ 1: ⚡ ШВИДКИЙ ІМПУЛЬС (CALL / PUT за ходом пробою) ---
-    # 3 тіки поспіль летять в один бік + ціна пробиває максимум/мінімум попередніх 4 свічок + тренд EMA(8)
-    ticks_3_up = len(recent_ticks) >= 3 and (recent_ticks[-1] > recent_ticks[-2] > recent_ticks[-3])
-    ticks_3_down = len(recent_ticks) >= 3 and (recent_ticks[-1] < recent_ticks[-2] < recent_ticks[-3])
+    # 2. Напрямок поштовху
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.45) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.55)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.45) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.55)
 
-    breakout_up = closes[-1] > max(highs[-5:-1]) and (closes[-1] > ema_now) and (ema_now > ema_prev)
-    breakout_down = closes[-1] < min(lows[-5:-1]) and (closes[-1] < ema_now) and (ema_now < ema_prev)
+    # 3. Початок відкату по живих тіках (2 кроки розвороту від піку)
+    tick_rebound_up = len(recent_ticks) >= 3 and (recent_ticks[-1] > recent_ticks[-2] >= recent_ticks[-3]) and (recent_ticks[-1] > lows[-1])
+    tick_rebound_down = len(recent_ticks) >= 3 and (recent_ticks[-1] < recent_ticks[-2] <= recent_ticks[-3]) and (recent_ticks[-1] < highs[-1])
 
-    impulse_call = ticks_3_up and breakout_up and (cur_range >= atr_val * 0.75) and (0.55 <= dem5 <= 0.88)
-    impulse_put = ticks_3_down and breakout_down and (cur_range >= atr_val * 0.75) and (0.12 <= dem5 <= 0.45)
-
-    # --- РЕЖИМ 2: ↩️ ВІДКАТ ПІСЛЯ СИЛЬНОГО ПОШТОВХУ (еталонна формула) ---
-    is_strong_push = max(cur_range, prev_range) >= (atr_val * 1.15)
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
-
-    tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
-    tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
-
-    # Трендовий запобіжник: не ловимо відкат проти сильного руху EMA(8)
-    not_strong_downtrend = not (closes[-1] < ema_now and ema_now < ema_prev)
-    not_strong_uptrend = not (closes[-1] > ema_now and ema_now > ema_prev)
-
-    rebound_buy = not_strong_downtrend and (not impulse_put) and is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
-    rebound_sell = not_strong_uptrend and (not impulse_call) and is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
+    buy_cond = is_strong_push and push_down and (dem3 <= 0.16) and tick_rebound_up
+    sell_cond = is_strong_push and push_up and (dem3 >= 0.84) and tick_rebound_down
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
 
-    new_sig = None
-    if impulse_call:
-        new_sig = {"direction": "BUY", "kind": "⚡ CALL", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif impulse_put:
-        new_sig = {"direction": "SELL", "kind": "⚡ PUT", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif rebound_buy:
-        new_sig = {"direction": "BUY", "kind": "↩️ ВІДКАТ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif rebound_sell:
-        new_sig = {"direction": "SELL", "kind": "↩️ ВІДКАТ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-
-    if new_sig:
+    if buy_cond:
+        sig_data = {
+            "direction": "BUY",
+            "rec_exp": chosen_exp,
+            "time": now_str,
+            "bucket": cur_bucket,
+            "ts": time.time()
+        }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
-            sig_store[sym] = new_sig
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
+            sig_store[sym] = sig_data
+
+    elif sell_cond:
+        sig_data = {
+            "direction": "SELL",
+            "rec_exp": chosen_exp,
+            "time": now_str,
+            "bucket": cur_bucket,
+            "ts": time.time()
+        }
+        prev_saved = sig_store.get(sym)
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
+            sig_store[sym] = sig_data
 
     return {
         "status": "READY",
@@ -155,6 +153,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         "dem3": round(dem3, 2),
         "cur_bucket": cur_bucket
     }
+
 
 def parse_assets(raw_assets):
     result = {}
@@ -275,11 +274,6 @@ async def market_worker():
     subscribed_set = set()
 
     while True:
-        # 1. Сторожовий таймер: якщо 70 сек немає жодного тіка — Railway сам чисто перезапустить контейнер за 5 сек
-        if time.time() - last_tick_ts > 70:
-            logging.error("WATCHDOG: NO TICKS FOR 70s — AUTO-RESTARTING CONTAINER")
-            os._exit(1)
-
         api = STATE["api"]
         if api is None or not STATE["connected"]:
             if not PO_SSID:
@@ -288,44 +282,33 @@ async def market_worker():
             try:
                 if api is not None:
                     try:
-                        await asyncio.wait_for(asyncio.to_thread(api.disconnect_websocket), timeout=4.0)
+                        await asyncio.to_thread(api.disconnect_websocket)
                     except Exception:
                         pass
                 new_api = PocketOption(PO_SSID)
-                ok, err = await asyncio.wait_for(asyncio.to_thread(new_api.connect), timeout=12.0)
+                ok, err = await asyncio.to_thread(new_api.connect)
                 if ok:
                     STATE["api"] = new_api
                     STATE["connected"] = True
                     subscribed_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (AUTO-HEALING RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (CLEAN SSL RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
-                    await asyncio.sleep(8)
+                    await asyncio.sleep(10)
                     continue
             except Exception as e:
                 STATE["connected"] = False
-                logging.error("CONNECT TIMEOUT/ERROR: %s", e)
-                await asyncio.sleep(8)
+                logging.error("CONNECT ERROR: %s", e)
+                await asyncio.sleep(10)
                 continue
 
-        # 2. Оновлення каталогу активів із жорстким таймаутом 6 сек (захист від зависання)
         try:
-            if hasattr(api, "update_assets"):
-                await asyncio.wait_for(asyncio.to_thread(api.update_assets), timeout=6.0)
-            raw = await asyncio.wait_for(asyncio.to_thread(api.get_assets), timeout=5.0)
+            raw = await asyncio.to_thread(api.get_assets)
             parsed = parse_assets(raw)
             if parsed:
                 STATE["assets"] = parsed
-                for tf_k in TF_SECONDS:
-                    for s_sym in list(STATE["last_signals"][tf_k].keys()):
-                        if parsed.get(s_sym, {}).get("payout", 0) < 92:
-                            STATE["last_signals"][tf_k].pop(s_sym, None)
-        except asyncio.TimeoutError:
-            logging.warning("ASSETS TIMEOUT — RESETTING SOCKET")
-            STATE["connected"] = False
-            continue
         except Exception:
             pass
 
@@ -338,30 +321,21 @@ async def market_worker():
             await asyncio.sleep(2)
             continue
 
-        # 3. Одноразова підписка з таймаутом на кожну нову 92% пару
+        # Підписуємося СУВОРО ОДИН РАЗ на кожну нову 92% пару без повторного спаму в SSL
         for sym in high_92_syms:
             if sym not in subscribed_set:
                 try:
-                    await asyncio.wait_for(asyncio.to_thread(api.subscribe, sym, 60), timeout=4.0)
+                    await asyncio.to_thread(api.subscribe, sym, 60)
                     subscribed_set.add(sym)
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.25)
                 except Exception:
                     pass
 
-        # 4. Зчитування свічок із захистом від зависання потоку (таймаут 8 сек)
-        try:
-            got_tick = await asyncio.wait_for(
-                asyncio.to_thread(update_all_symbols_sync, api, high_92_syms),
-                timeout=8.0
-            )
-            if got_tick:
-                last_tick_ts = time.time()
-            elif time.time() - last_tick_ts > 22:
-                logging.warning("NO TICKS FOR 22s — RECONNECTING SOCKET")
-                STATE["connected"] = False
-                continue
-        except asyncio.TimeoutError:
-            logging.warning("TICKS READ TIMEOUT — RECONNECTING SOCKET")
+        got_tick = await asyncio.to_thread(update_all_symbols_sync, api, high_92_syms)
+        if got_tick:
+            last_tick_ts = time.time()
+        elif time.time() - last_tick_ts > 25:
+            logging.warning("NO TICKS FOR 25s — RECONNECTING SOCKET")
             STATE["connected"] = False
             continue
 
