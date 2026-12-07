@@ -329,36 +329,36 @@ def fetch_initial_history_sync(api, sym):
         return False
 
 def update_all_symbols_sync(api, symbols):
-    """Будує свічки 1m, 5m, 10m, 15m поверх завантаженої історії та повертає True при новому тіку"""
+    """Будує свічки 1m, 5m, 10m, 15m з усього доступного буфера тіків брокера"""
     got_fresh_tick = False
     for sym in symbols:
         try:
-            ticks = api.get_realtime_ticks(sym, 5)
+            ticks = api.get_realtime_ticks(sym, 500)
             if not ticks:
                 continue
-            ts, price = ticks[-1]
-            price = float(price)
 
-            t_hist = STATE["ticks"].setdefault(sym, [])
-            if not t_hist or t_hist[-1] != price:
-                t_hist.append(price)
-                got_fresh_tick = True
-                if len(t_hist) > 15:
-                    STATE["ticks"][sym] = t_hist[-15:]
-
-            for tf_key, sec in TF_SECONDS.items():
-                bucket = int(ts // sec) * sec
-                hist = STATE["candles"][tf_key].setdefault(sym, [])
-                if not hist or hist[-1]["time"] < bucket:
-                    hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
+            for ts, raw_price in ticks:
+                price = float(raw_price)
+                t_hist = STATE["ticks"].setdefault(sym, [])
+                if not t_hist or t_hist[-1] != price:
+                    t_hist.append(price)
                     got_fresh_tick = True
-                    if len(hist) > 50:
-                        STATE["candles"][tf_key][sym] = hist[-50:]
-                else:
-                    cur = hist[-1]
-                    cur["high"] = max(cur["high"], price)
-                    cur["low"] = min(cur["low"], price)
-                    cur["close"] = price
+                    if len(t_hist) > 15:
+                        STATE["ticks"][sym] = t_hist[-15:]
+
+                for tf_key, sec in TF_SECONDS.items():
+                    bucket = int(ts // sec) * sec
+                    hist = STATE["candles"][tf_key].setdefault(sym, [])
+                    if not hist or hist[-1]["time"] < bucket:
+                        hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
+                        got_fresh_tick = True
+                        if len(hist) > 50:
+                            STATE["candles"][tf_key][sym] = hist[-50:]
+                    else:
+                        cur = hist[-1]
+                        cur["high"] = max(cur["high"], price)
+                        cur["low"] = min(cur["low"], price)
+                        cur["close"] = price
         except Exception:
             continue
     return got_fresh_tick
