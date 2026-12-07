@@ -216,7 +216,7 @@ async def handle_status(request):
     tf_signals_map = STATE["last_signals"][tf_key]
 
     for sym, info in STATE["assets"].items():
-        if info.get("is_open") and info.get("payout", 0) >= 92:
+        if info.get("is_open") and info.get("payout", 0) >= 90:
             c_list = tf_candles_map.get(sym, [])
             t_list = STATE["ticks"].get(sym, [])
             res = analyze_pair_tf(sym, tf_key, c_list, t_list, chosen_exp)
@@ -252,8 +252,65 @@ async def handle_status(request):
         "rows": rows
     })
 
+def fetch_initial_history_sync(api, sym):
+    """Миттєво завантажує 25 попередніх свічок з історії брокера для 1m, 5m, 10m, 15m"""
+    try:
+        # Завантажуємо 350 хвилинних свічок з сервера брокера, щоб миттєво зібрати історію для всіх ТФ (1m, 5m, 10m, 15m)
+        raw_m1 = api.get_candles(sym, 60, 350)
+        if not raw_m1 or not isinstance(raw_m1, list):
+            return False
+
+        parsed_m1 = []
+        for item in raw_m1:
+            if isinstance(item, dict):
+                t_val = int(item.get("time", 0))
+                o_val = float(item.get("open", 0))
+                h_val = float(item.get("high", 0))
+                l_val = float(item.get("low", 0))
+                c_val = float(item.get("close", 0))
+            elif isinstance(item, (list, tuple)) and len(item) >= 5:
+                t_val = int(item[0])
+                o_val, c_val, h_val, l_val = float(item[1]), float(item[2]), float(item[3]), float(item[4])
+            else:
+                continue
+            if t_val > 0 and c_val > 0:
+                parsed_m1.append({"time": t_val, "open": o_val, "high": h_val, "low": l_val, "close": c_val})
+
+        if len(parsed_m1) < 20:
+            return False
+
+        parsed_m1.sort(key=lambda x: x["time"])
+
+        # Агрегуємо історію для кожного таймфрейму (беремо останні 20 закритих свічок)
+        for tf_key, sec in TF_SECONDS.items():
+            buckets = {}
+            for bar in parsed_m1:
+                b_ts = (bar["time"] // sec) * sec
+                if b_ts not in buckets:
+                    buckets[b_ts] = {
+                        "time": b_ts,
+                        "open": bar["open"],
+                        "high": bar["high"],
+                        "low": bar["low"],
+                        "close": bar["close"]
+                    }
+                else:
+                    cur = buckets[b_ts]
+                    cur["high"] = max(cur["high"], bar["high"])
+                    cur["low"] = min(cur["low"], bar["low"])
+                    cur["close"] = bar["close"]
+
+            sorted_bars = [buckets[k] for k in sorted(buckets.keys())]
+            # Залишаємо рівно 20 попередніх свічок, щоб наступні 2 живі свічки довели лічильник до 22!
+            if len(sorted_bars) >= 20:
+                STATE["candles"][tf_key][sym] = sorted_bars[-20:]
+        return True
+    except Exception as e:
+        logging.warning("History preload skipped for %s: %s", sym, e)
+        return False
+
 def update_all_symbols_sync(api, symbols):
-    """Будує свічки 1m, 5m, 10m, 15m та повертає True, якщо надійшов живий тік"""
+    """Будує свічки 1m, 5m, 10m, 15m поверх завантаженої історії та повертає True при новому тіку"""
     got_fresh_tick = False
     for sym in symbols:
         try:
@@ -290,6 +347,7 @@ def update_all_symbols_sync(api, symbols):
 async def market_worker():
     last_tick_ts = time.time()
     subscribed_set = set()
+    history_loaded_set = set()
 
     while True:
         if time.time() - last_tick_ts > 70:
@@ -313,8 +371,9 @@ async def market_worker():
                     STATE["api"] = new_api
                     STATE["connected"] = True
                     subscribed_set = set()
+                    history_loaded_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (1m/5m/10m/15m ADX+EMA+LEVELS RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (INSTANT 20-BAR HISTORY + 2 LIVE)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -335,7 +394,7 @@ async def market_worker():
                 STATE["assets"] = parsed
                 for tf_k in TF_SECONDS:
                     for s_sym in list(STATE["last_signals"][tf_k].keys()):
-                        if parsed.get(s_sym, {}).get("payout", 0) < 92:
+                        if parsed.get(s_sym, {}).get("payout", 0) < 90:
                             STATE["last_signals"][tf_k].pop(s_sym, None)
         except asyncio.TimeoutError:
             STATE["connected"] = False
@@ -345,7 +404,7 @@ async def market_worker():
 
         high_92_syms = sorted([
             s for s, info in STATE["assets"].items()
-            if info.get("is_open") and info.get("payout", 0) >= 92
+            if info.get("is_open") and info.get("payout", 0) >= 90
         ])
 
         if not high_92_syms:
@@ -360,6 +419,17 @@ async def market_worker():
                     await asyncio.sleep(0.2)
                 except Exception:
                     pass
+
+            # Миттєве завантаження 20 попередніх свічок для кожної 92% пари
+            if sym not in history_loaded_set:
+                try:
+                    loaded = await asyncio.wait_for(asyncio.to_thread(fetch_initial_history_sync, api, sym), timeout=6.0)
+                    history_loaded_set.add(sym)
+                    if loaded:
+                        logging.info("Preloaded 20 historical bars for %s", sym)
+                    await asyncio.sleep(0.15)
+                except Exception:
+                    history_loaded_set.add(sym)
 
         try:
             got_tick = await asyncio.wait_for(
