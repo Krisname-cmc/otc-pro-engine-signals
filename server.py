@@ -329,8 +329,9 @@ async def market_worker():
     subscribed_set = set()
 
     while True:
-        if time.time() - last_tick_ts > 70:
-            logging.error("WATCHDOG: NO TICKS FOR 70s — AUTO-RESTARTING CONTAINER")
+        # Перезапуск контейнера тільки якщо потік повністю мертвий понад 5 хвилин
+        if time.time() - last_tick_ts > 300:
+            logging.error("WATCHDOG: NO TICKS FOR 300s — AUTO-RESTARTING CONTAINER")
             os._exit(1)
 
         api = STATE["api"]
@@ -351,7 +352,7 @@ async def market_worker():
                     STATE["connected"] = True
                     subscribed_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (CLEAN 14-BAR ADX+EMA RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (STABLE 14-BAR RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -364,8 +365,6 @@ async def market_worker():
                 continue
 
         try:
-            if hasattr(api, "update_assets"):
-                await asyncio.wait_for(asyncio.to_thread(api.update_assets), timeout=6.0)
             raw = await asyncio.wait_for(asyncio.to_thread(api.get_assets), timeout=5.0)
             parsed = parse_assets(raw)
             if parsed:
@@ -374,9 +373,6 @@ async def market_worker():
                     for s_sym in list(STATE["last_signals"][tf_k].keys()):
                         if parsed.get(s_sym, {}).get("payout", 0) < 90:
                             STATE["last_signals"][tf_k].pop(s_sym, None)
-        except asyncio.TimeoutError:
-            STATE["connected"] = False
-            continue
         except Exception:
             pass
 
@@ -389,12 +385,13 @@ async def market_worker():
             await asyncio.sleep(2)
             continue
 
+        # Підписуємося СУВОРО ОДИН РАЗ на кожну нову 90%+ пару (без перевантаження SSL!)
         for sym in active_syms:
             if sym not in subscribed_set:
                 try:
                     await asyncio.wait_for(asyncio.to_thread(api.subscribe, sym, 60), timeout=4.0)
                     subscribed_set.add(sym)
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.2)
                 except Exception:
                     pass
 
@@ -405,7 +402,8 @@ async def market_worker():
             )
             if got_tick:
                 last_tick_ts = time.time()
-            elif time.time() - last_tick_ts > 22:
+            elif time.time() - last_tick_ts > 25:
+                logging.warning("NO TICKS FOR 25s — SOFT RECONNECT")
                 STATE["connected"] = False
                 continue
         except asyncio.TimeoutError:
