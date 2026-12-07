@@ -38,7 +38,7 @@ STATE = {
     "connected": False
 }
 
-def calculate_ema(closes, period=14):
+def calculate_ema(closes, period=10):
     if len(closes) < period + 2:
         return None, None
     k = 2 / (period + 1)
@@ -47,8 +47,8 @@ def calculate_ema(closes, period=14):
         ema_vals.append(p * k + ema_vals[-1] * (1 - k))
     return ema_vals[-1], ema_vals[-3]
 
-def calculate_adx(highs, lows, closes, period=10):
-    """Розрахунок ADX(10), +DI та -DI для вимірювання сили тренду"""
+def calculate_adx(highs, lows, closes, period=6):
+    """Розрахунок ADX(6), +DI та -DI для швидкого старту на 14 свічках"""
     if len(closes) < period * 2 + 2:
         return None, None, None, None
 
@@ -92,8 +92,8 @@ def calculate_adx(highs, lows, closes, period=10):
     return adx_now, adx_prev, p_di_last, m_di_last
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Точний вхід на відкритті свічки (00-15 сек) для TF 1m -> EXP 1m: EMA(14) + ADX(10) + Рівні"""
-    needed_bars = 22
+    """Чистий аналіз на 14 свічках: EMA(10) + ADX(6) + Рівні підтримки/опору"""
+    needed_bars = 14
     if not candles or len(candles) < needed_bars:
         return {
             "status": "WARMING",
@@ -107,8 +107,8 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     lows = [float(x["low"]) for x in candles]
     closes = [float(x["close"]) for x in candles]
 
-    ema_now, ema_prev = calculate_ema(closes, period=14)
-    adx_now, adx_prev, plus_di, minus_di = calculate_adx(highs, lows, closes, period=10)
+    ema_now, ema_prev = calculate_ema(closes, period=10)
+    adx_now, adx_prev, plus_di, minus_di = calculate_adx(highs, lows, closes, period=6)
 
     if ema_now is None or adx_now is None:
         return {"status": "SCAN", "price": closes[-1]}
@@ -117,7 +117,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     tf_sec = TF_SECONDS.get(tf_key, 60)
     sec_in_bar = int(time.time()) % tf_sec
 
-    # Для 1m -> 1m заходимо ТІЛЬКИ у перші 14 секунд свічки, щоб угода закрилася разом зі свічкою!
+    # Для 1m вхід суворо у перші 14 секунд нової свічки
     if tf_key == "1m" and sec_in_bar > 14:
         return {
             "status": "READY",
@@ -137,16 +137,16 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     tick_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    # Тінь відбою на щойно закритій свічці (candles[-2])
+    # Тінь відбою на щойно закритій свічці
     prev_range = max(highs[-2] - lows[-2], 1e-9)
     prev_lower_wick = (min(opens[-2], closes[-2]) - lows[-2]) / prev_range
     prev_upper_wick = (highs[-2] - max(opens[-2], closes[-2])) / prev_range
 
-    # 1. Пробій рівня за сильним трендом (ADX >= 24) на відкритті нової свічки
+    # 1. Пробій рівня за сильним трендом (ADX >= 24)
     strong_trend_buy = trend_up and (adx_now >= 24) and (adx_now >= adx_prev) and (plus_di > minus_di) and (closes[-2] > res_line) and (closes[-1] >= opens[-1]) and tick_up
     strong_trend_sell = trend_down and (adx_now >= 24) and (adx_now >= adx_prev) and (minus_di > plus_di) and (closes[-2] < sup_line) and (closes[-1] <= opens[-1]) and tick_down
 
-    # 2. Відбій від рівня з тінню >= 30% на щойно закритій свічці (ADX < 24)
+    # 2. Відбій від рівня з тінню >= 30% (ADX < 24)
     bounce_buy = (adx_now < 24) and (not trend_down) and (lows[-2] <= sup_line) and (prev_lower_wick >= 0.30) and (closes[-1] >= opens[-1]) and tick_up
     bounce_sell = (adx_now < 24) and (not trend_up) and (highs[-2] >= res_line) and (prev_upper_wick >= 0.30) and (closes[-1] <= opens[-1]) and tick_down
 
@@ -252,84 +252,8 @@ async def handle_status(request):
         "rows": rows
     })
 
-def fetch_initial_history_sync(api, sym):
-    """Миттєво завантажує 20 попередніх свічок із буфера api.get_realtime_candles(sym, 60)"""
-    try:
-        time.sleep(0.6)
-        raw_m1 = None
-        if hasattr(api, "get_realtime_candles"):
-            raw_m1 = api.get_realtime_candles(sym, 60)
-
-        if isinstance(raw_m1, dict):
-            # Якщо словник {timestamp: {open, close, high, low}}, перетворюємо на список
-            temp_list = []
-            for k, v in raw_m1.items():
-                if isinstance(v, dict):
-                    row = {**v}
-                    row.setdefault("time", k)
-                    temp_list.append(row)
-            raw_m1 = temp_list
-
-        if not raw_m1 or not isinstance(raw_m1, list):
-            return False
-
-        parsed_m1 = []
-        for item in raw_m1:
-            if isinstance(item, dict):
-                t_val = int(item.get("time") or item.get("timestamp") or item.get("ts") or 0)
-                if t_val > 10**11:
-                    t_val = t_val // 1000
-                o_val = float(item.get("open") or 0)
-                h_val = float(item.get("high") or 0)
-                l_val = float(item.get("low") or 0)
-                c_val = float(item.get("close") or 0)
-            elif isinstance(item, (list, tuple)) and len(item) >= 5:
-                t_val = int(item[0])
-                if t_val > 10**11:
-                    t_val = t_val // 1000
-                o_val, c_val, h_val, l_val = float(item[1]), float(item[2]), float(item[3]), float(item[4])
-            else:
-                continue
-
-            if t_val > 0 and c_val > 0:
-                if h_val <= 0:
-                    h_val = max(o_val, c_val)
-                if l_val <= 0:
-                    l_val = min(o_val, c_val)
-                parsed_m1.append({"time": t_val, "open": o_val, "high": h_val, "low": l_val, "close": c_val})
-
-        if len(parsed_m1) < 20:
-            return False
-
-        parsed_m1.sort(key=lambda x: x["time"])
-
-        for tf_key, sec in TF_SECONDS.items():
-            buckets = {}
-            for bar in parsed_m1:
-                b_ts = (bar["time"] // sec) * sec
-                if b_ts not in buckets:
-                    buckets[b_ts] = {
-                        "time": b_ts,
-                        "open": bar["open"],
-                        "high": bar["high"],
-                        "low": bar["low"],
-                        "close": bar["close"]
-                    }
-                else:
-                    cur = buckets[b_ts]
-                    cur["high"] = max(cur["high"], bar["high"])
-                    cur["low"] = min(cur["low"], bar["low"])
-                    cur["close"] = bar["close"]
-
-            sorted_bars = [buckets[k] for k in sorted(buckets.keys())]
-            if len(sorted_bars) >= 20:
-                STATE["candles"][tf_key][sym] = sorted_bars[-20:]
-        return True
-    except Exception:
-        return False
-
 def update_all_symbols_sync(api, symbols):
-    """Будує свічки 1m, 5m, 10m, 15m з усього доступного буфера тіків брокера"""
+    """Будує свічки 1m, 5m, 10m, 15m з живих тіків та повертає True при новому тіку"""
     got_fresh_tick = False
     for sym in symbols:
         try:
@@ -352,8 +276,8 @@ def update_all_symbols_sync(api, symbols):
                     if not hist or hist[-1]["time"] < bucket:
                         hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
                         got_fresh_tick = True
-                        if len(hist) > 50:
-                            STATE["candles"][tf_key][sym] = hist[-50:]
+                        if len(hist) > 40:
+                            STATE["candles"][tf_key][sym] = hist[-40:]
                     else:
                         cur = hist[-1]
                         cur["high"] = max(cur["high"], price)
@@ -366,7 +290,6 @@ def update_all_symbols_sync(api, symbols):
 async def market_worker():
     last_tick_ts = time.time()
     subscribed_set = set()
-    history_loaded_set = set()
 
     while True:
         if time.time() - last_tick_ts > 70:
@@ -390,9 +313,8 @@ async def market_worker():
                     STATE["api"] = new_api
                     STATE["connected"] = True
                     subscribed_set = set()
-                    history_loaded_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (INSTANT 20-BAR HISTORY + 2 LIVE)")
+                    logging.info("CONNECTED TO POCKET OPTION (CLEAN 14-BAR ADX+EMA RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -421,38 +343,27 @@ async def market_worker():
         except Exception:
             pass
 
-        high_92_syms = sorted([
+        active_syms = sorted([
             s for s, info in STATE["assets"].items()
             if info.get("is_open") and info.get("payout", 0) >= 90
         ])
 
-        if not high_92_syms:
+        if not active_syms:
             await asyncio.sleep(2)
             continue
 
-        for sym in high_92_syms:
+        for sym in active_syms:
             if sym not in subscribed_set:
                 try:
                     await asyncio.wait_for(asyncio.to_thread(api.subscribe, sym, 60), timeout=4.0)
                     subscribed_set.add(sym)
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.15)
                 except Exception:
                     pass
 
-            # Миттєве завантаження 20 попередніх свічок для кожної 92% пари
-            if sym not in history_loaded_set:
-                try:
-                    loaded = await asyncio.wait_for(asyncio.to_thread(fetch_initial_history_sync, api, sym), timeout=6.0)
-                    history_loaded_set.add(sym)
-                    if loaded:
-                        logging.info("Preloaded 20 historical bars for %s", sym)
-                    await asyncio.sleep(0.15)
-                except Exception:
-                    history_loaded_set.add(sym)
-
         try:
             got_tick = await asyncio.wait_for(
-                asyncio.to_thread(update_all_symbols_sync, api, high_92_syms),
+                asyncio.to_thread(update_all_symbols_sync, api, active_syms),
                 timeout=8.0
             )
             if got_tick:
@@ -478,7 +389,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info("MULTI-TF ADX RADAR RUNNING ON PORT %s", PORT)
+    logging.info("CLEAN 14-BAR ADX RADAR RUNNING ON PORT %s", PORT)
     while True:
         await asyncio.sleep(3600)
 
