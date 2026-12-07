@@ -307,10 +307,18 @@ async def market_worker():
                 continue
 
         try:
+            # Примусово запитуємо свіжий каталог активів без кешування
+            if hasattr(api, "update_assets"):
+                await asyncio.to_thread(api.update_assets)
             raw = await asyncio.to_thread(api.get_assets)
             parsed = parse_assets(raw)
             if parsed:
                 STATE["assets"] = parsed
+                # Очищаємо старі сигнали для пар, де виплата вже впала нижче 92%
+                for tf_k in TF_SECONDS:
+                    for s_sym in list(STATE["last_signals"][tf_k].keys()):
+                        if parsed.get(s_sym, {}).get("payout", 0) < 92:
+                            STATE["last_signals"][tf_k].pop(s_sym, None)
         except Exception:
             pass
 
