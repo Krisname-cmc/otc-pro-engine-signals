@@ -123,8 +123,12 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    rebound_buy = (not impulse_put) and is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
-    rebound_sell = (not impulse_call) and is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
+    # Трендовий запобіжник: не ловимо відкат проти сильного руху EMA(8)
+    not_strong_downtrend = not (closes[-1] < ema_now and ema_now < ema_prev)
+    not_strong_uptrend = not (closes[-1] > ema_now and ema_now > ema_prev)
+
+    rebound_buy = not_strong_downtrend and (not impulse_put) and is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
+    rebound_sell = not_strong_uptrend and (not impulse_call) and is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
