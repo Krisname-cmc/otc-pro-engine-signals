@@ -23,18 +23,16 @@ FIAT_AND_METALS = {
 }
 
 TF_SECONDS = {
-    "1m": 60,
-    "5m": 300,
-    "10m": 600,
-    "15m": 900
+    "15s": 15,
+    "1m": 60
 }
 
 STATE = {
     "api": None,
     "assets": {},
-    "candles": {"1m": {}, "5m": {}, "10m": {}, "15m": {}},
+    "candles": {"15s": {}, "1m": {}},
     "ticks": {},
-    "last_signals": {"1m": {}, "5m": {}, "10m": {}, "15m": {}},
+    "last_signals": {"15s": {}, "1m": {}},
     "connected": False
 }
 
@@ -92,8 +90,8 @@ def calculate_adx(highs, lows, closes, period=6):
     return adx_now, adx_prev, p_di_last, m_di_last
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Збалансований аналіз на 14 свічках: EMA(10) + ADX(6) + Рівні підтримки/опору без зайвих блокувань"""
-    needed_bars = 14
+    """Детектор відкату (1.15 ATR + DeMarker 3) з АВТО-підбором часу угоди (15s / 30s / 1m)"""
+    needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
             "status": "WARMING",
@@ -107,60 +105,73 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     lows = [float(x["low"]) for x in candles]
     closes = [float(x["close"]) for x in candles]
 
-    ema_now, ema_prev = calculate_ema(closes, period=10)
-    adx_now, adx_prev, plus_di, minus_di = calculate_adx(highs, lows, closes, period=6)
+    ema_now, ema_prev, atr_val = calculate_ema_and_atr(highs, lows, closes, period=8)
+    dem5 = calculate_demarker(highs, lows, period=5)
+    dem3 = calculate_demarker(highs, lows, period=3)
 
-    if ema_now is None or adx_now is None:
+    if ema_now is None or dem5 is None or dem3 is None or atr_val <= 0:
         return {"status": "SCAN", "price": closes[-1]}
 
     cur_bucket = candles[-1]["time"]
 
-    # Рівні підтримки та опору по останніх 10 закритих свічках
-    res_line = max(highs[-11:-1])
-    sup_line = min(lows[-11:-1])
+    cur_range = highs[-1] - lows[-1]
+    prev_range = highs[-2] - lows[-2]
+    max_push = max(cur_range, prev_range)
+    is_strong_push = max_push >= (atr_val * 1.15)
 
-    trend_up = (closes[-1] > ema_now) and (ema_now >= ema_prev)
-    trend_down = (closes[-1] < ema_now) and (ema_now <= ema_prev)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
 
-    tick_up = len(recent_ticks) >= 2 and (recent_ticks[-1] >= recent_ticks[-2])
-    tick_down = len(recent_ticks) >= 2 and (recent_ticks[-1] <= recent_ticks[-2])
+    tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
+    tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    # Тіні поточної або попередньої свічки для підтвердження відбою
-    bar_range = max(highs[-1] - lows[-1], 1e-9)
-    lower_wick = (min(opens[-1], closes[-1]) - lows[-1]) / bar_range
-    upper_wick = (highs[-1] - max(opens[-1], closes[-1])) / bar_range
+    buy_cond = is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
+    sell_cond = is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
 
-    # 1. Пробій рівня за впевненим трендом (ADX >= 18)
-    strong_trend_buy = trend_up and (adx_now >= 18) and (plus_di > minus_di) and (closes[-1] > res_line) and tick_up
-    strong_trend_sell = trend_down and (adx_now >= 18) and (minus_di > plus_di) and (closes[-1] < sup_line) and tick_down
+    def pick_auto_exp(is_buy):
+        if chosen_exp != "AUTO":
+            return chosen_exp
+        extreme = dem3 if is_buy else (1.0 - dem3)
+        if max_push >= (atr_val * 1.60) and extreme <= 0.14:
+            return "15s"
+        if cur_range >= (atr_val * 1.10) and prev_range >= (atr_val * 1.10):
+            return "1m"
+        return "30s"
 
-    # 2. Відбій від рівня підтримки/опору з тінню >= 20%
-    bounce_buy = (not trend_down) and (lows[-1] <= sup_line) and (lower_wick >= 0.20) and (closes[-1] >= opens[-1]) and tick_up
-    bounce_sell = (not trend_up) and (highs[-1] >= res_line) and (upper_wick >= 0.20) and (closes[-1] <= opens[-1]) and tick_down
-
-    now_str = datetime.now(KYIV_TZ).strftime("%H:%M")
+    now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
 
-    new_sig = None
-    if strong_trend_buy:
-        new_sig = {"direction": "BUY", "kind": "📈 ТРЕНД", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif strong_trend_sell:
-        new_sig = {"direction": "SELL", "kind": "📉 ТРЕНД", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif bounce_buy:
-        new_sig = {"direction": "BUY", "kind": "🛡️ РІВЕНЬ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif bounce_sell:
-        new_sig = {"direction": "SELL", "kind": "🛡️ РІВЕНЬ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-
-    if new_sig:
+    if buy_cond:
+        sig_data = {
+            "direction": "BUY",
+            "kind": "↩️ ВІДКАТ",
+            "rec_exp": pick_auto_exp(True),
+            "time": now_str,
+            "bucket": cur_bucket,
+            "ts": time.time()
+        }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != new_sig["direction"]:
-            sig_store[sym] = new_sig
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
+            sig_store[sym] = sig_data
+
+    elif sell_cond:
+        sig_data = {
+            "direction": "SELL",
+            "kind": "↩️ ВІДКАТ",
+            "rec_exp": pick_auto_exp(False),
+            "time": now_str,
+            "bucket": cur_bucket,
+            "ts": time.time()
+        }
+        prev_saved = sig_store.get(sym)
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
+            sig_store[sym] = sig_data
 
     return {
         "status": "READY",
         "price": closes[-1],
-        "adx": round(adx_now, 1),
-        "di_diff": round(plus_di - minus_di, 1),
+        "dem5": round(dem5, 2),
+        "dem3": round(dem3, 2),
         "cur_bucket": cur_bucket
     }
 
@@ -258,7 +269,7 @@ async def handle_status(request):
             t_list = STATE["ticks"].get(sym, [])
             res = analyze_pair_tf(sym, tf_key, c_list, t_list, chosen_exp)
             last_sig = tf_signals_map.get(sym)
-            if last_sig:
+            if last_sig and chosen_exp != "AUTO":
                 last_sig = {**last_sig, "rec_exp": chosen_exp}
             is_fresh = bool(last_sig and res.get("cur_bucket") == last_sig.get("bucket"))
             rows.append({
