@@ -36,58 +36,41 @@ STATE = {
     "connected": False
 }
 
-def calculate_ema(closes, period=10):
+def calculate_ema_and_atr(highs, lows, closes, period=8):
     if len(closes) < period + 2:
-        return None, None
+        return None, None, None
     k = 2 / (period + 1)
     ema_vals = [closes[0]]
     for p in closes[1:]:
         ema_vals.append(p * k + ema_vals[-1] * (1 - k))
-    return ema_vals[-1], ema_vals[-3]
 
-def calculate_adx(highs, lows, closes, period=6):
-    """Розрахунок ADX(6), +DI та -DI для швидкого старту на 14 свічках"""
-    if len(closes) < period * 2 + 2:
-        return None, None, None, None
-
-    trs, plus_dm, minus_dm = [], [], []
-    for i in range(1, len(closes)):
+    trs = []
+    for i in range(-period, 0):
         tr = max(
             highs[i] - lows[i],
             abs(highs[i] - closes[i - 1]),
             abs(lows[i] - closes[i - 1])
         )
-        up_move = highs[i] - highs[i - 1]
-        down_move = lows[i - 1] - lows[i]
-
-        p_dm = up_move if (up_move > down_move and up_move > 0) else 0.0
-        m_dm = down_move if (down_move > up_move and down_move > 0) else 0.0
-
         trs.append(tr)
-        plus_dm.append(p_dm)
-        minus_dm.append(m_dm)
+    atr_val = statistics.mean(trs)
+    return ema_vals[-1], ema_vals[-3], atr_val
 
-    dx_list = []
-    p_di_last, m_di_last = 0.0, 0.0
+def calculate_demarker(highs, lows, period=5):
+    if len(highs) < period + 2:
+        return None
+    de_max, de_min = [], []
+    for i in range(-period, 0):
+        diff_h = highs[i] - highs[i - 1]
+        diff_l = lows[i - 1] - lows[i]
+        de_max.append(diff_h if diff_h > 0 else 0.0)
+        de_min.append(diff_l if diff_l > 0 else 0.0)
 
-    for idx in range(period - 1, len(trs)):
-        atr_sum = sum(trs[idx - period + 1:idx + 1])
-        if atr_sum == 0:
-            dx_list.append(0.0)
-            continue
-        p_di = 100.0 * (sum(plus_dm[idx - period + 1:idx + 1]) / atr_sum)
-        m_di = 100.0 * (sum(minus_dm[idx - period + 1:idx + 1]) / atr_sum)
-        di_sum = p_di + m_di
-        dx = 0.0 if di_sum == 0 else (100.0 * abs(p_di - m_di) / di_sum)
-        dx_list.append(dx)
-        p_di_last, m_di_last = p_di, m_di
-
-    if len(dx_list) < period + 1:
-        return None, None, None, None
-
-    adx_now = statistics.mean(dx_list[-period:])
-    adx_prev = statistics.mean(dx_list[-period - 1:-1])
-    return adx_now, adx_prev, p_di_last, m_di_last
+    sum_max = sum(de_max)
+    sum_min = sum(de_min)
+    denom = sum_max + sum_min
+    if denom == 0:
+        return 0.5
+    return sum_max / denom
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     """Детектор відкату (1.15 ATR + DeMarker 3) з АВТО-підбором часу угоди (15s / 30s / 1m)"""
