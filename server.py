@@ -84,7 +84,7 @@ def calculate_cci(highs, lows, closes, period=6):
     return (tps[-1] - sma_tp) / (0.015 * mean_dev)
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Збалансований детектор: Поштовх ATR + (DeMarker 3 АБО CCI 6) + АВТО-експірація"""
+    """Снайперський детектор відкату: Поштовх 1.15 ATR + DeMarker(3) І CCI(6) разом + Захист від потяга"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
@@ -110,25 +110,27 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     cur_bucket = candles[-1]["time"]
 
+    # Захист від затяжного безвідкатного тренду (3 свічки поспіль в один бік)
+    three_red = (closes[-2] < opens[-2]) and (closes[-3] < opens[-3]) and (closes[-4] < opens[-4])
+    three_green = (closes[-2] > opens[-2]) and (closes[-3] > opens[-3]) and (closes[-4] > opens[-4])
+
+    # 1. Еталонний сильний поштовх (1.15 * ATR)
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
     max_push = max(cur_range, prev_range)
-    is_strong_push = max_push >= (atr_val * 1.05)
+    is_strong_push = max_push >= (atr_val * 1.15)
 
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.0) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.05)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.0) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.05)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
 
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    # Сигнал спрацьовує, коли є поштовх + (пік DeMarker(3) АБО екстремум CCI(6)) + тік розвороту
-    buy_osc = (dem3 <= 0.25) or (cci6 <= -100)
-    sell_osc = (dem3 >= 0.75) or (cci6 >= 100)
+    # 2. Снайперське підтвердження ОБОМА осциляторами одночасно (DeMarker 3 + CCI 6)
+    buy_cond = (not three_red) and is_strong_push and push_down and (dem3 <= 0.25) and (cci6 <= -85) and tick_rebound_up
+    sell_cond = (not three_green) and is_strong_push and push_up and (dem3 >= 0.75) and (cci6 >= 85) and tick_rebound_down
 
-    buy_cond = is_strong_push and push_down and buy_osc and tick_rebound_up
-    sell_cond = is_strong_push and push_up and sell_osc and tick_rebound_down
-
-    push_ratio = min(max_push / max(atr_val * 1.15, 1e-9), 1.0)
+    push_ratio = min(max_push / max(atr_val * 1.25, 1e-9), 1.0)
     cci_ratio = min(abs(cci6) / 110.0, 1.0)
     dem_extreme = max(1.0 - dem3, dem3)
     sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 30 + dem_extreme * 35))))
@@ -137,9 +139,9 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         if chosen_exp != "AUTO":
             return chosen_exp
         extreme = dem3 if is_buy else (1.0 - dem3)
-        if max_push >= (atr_val * 1.55) and extreme <= 0.14:
+        if max_push >= (atr_val * 1.60) and extreme <= 0.14 and abs(cci6) >= 130:
             return "15s"
-        if cur_range >= (atr_val * 1.05) and prev_range >= (atr_val * 1.05):
+        if cur_range >= (atr_val * 1.10) and prev_range >= (atr_val * 1.10):
             return "1m"
         return "30s"
 
@@ -156,7 +158,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
     elif sell_cond:
@@ -169,7 +171,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             "ts": time.time()
         }
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = sig_data
 
     return {
