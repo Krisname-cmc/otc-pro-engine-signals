@@ -391,15 +391,24 @@ async def market_worker():
         except Exception:
             pass
 
-        # У фоні збираємо свічки для всіх відкритих пар від 75%+, щоб при підйомі до 90%+ вони вже були готові!
+        # Підписуємося тільки на пари 90%+, щоб не перевантажувати SSL-буфер брокера
         active_syms = sorted([
             s for s, info in STATE["assets"].items()
-            if info.get("is_open") and info.get("payout", 0) >= 75
+            if info.get("is_open") and info.get("payout", 0) >= 90
         ])
 
         if not active_syms:
             await asyncio.sleep(2)
             continue
+
+        for sym in active_syms:
+            if sym not in subscribed_set:
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(api.subscribe, sym, 60), timeout=4.0)
+                    subscribed_set.add(sym)
+                    await asyncio.sleep(0.35)
+                except Exception:
+                    pass
 
         # Підписуємося СУВОРО ОДИН РАЗ на кожну нову 90%+ пару (без перевантаження SSL!)
         for sym in active_syms:
