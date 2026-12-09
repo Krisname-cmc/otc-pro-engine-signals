@@ -71,16 +71,28 @@ def calculate_demarker(highs, lows, period=5):
     if denom == 0:
         return 0.5
     return sum_max / denom
+    
+def calculate_cci(highs, lows, closes, period=6):
+    """Розрахунок швидкого осцилятора CCI(6) для лову екстремальних відхилень ціни"""
+    if len(closes) < period:
+        return None
+    tps = [(highs[i] + lows[i] + closes[i]) / 3.0 for i in range(-period, 0)]
+    sma_tp = statistics.mean(tps)
+    mean_dev = statistics.mean([abs(tp - sma_tp) for tp in tps])
+    if mean_dev == 0:
+        return 0.0
+    return (tps[-1] - sma_tp) / (0.015 * mean_dev)
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Детектор відкату (1.15 ATR + DeMarker 3) з АВТО-підбором часу угоди (15s / 30s / 1m)"""
+    """Посилений детектор відкату: Поштовх ATR + DeMarker(3) + CCI(6) + АВТО-експірація"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
             "status": "WARMING",
             "collected": len(candles),
             "needed": needed_bars,
-            "price": round(recent_ticks[-1], 5) if recent_ticks else None
+            "price": round(recent_ticks[-1], 5) if recent_ticks else None,
+            "ticks": recent_ticks[-15:] if recent_ticks else []
         }
 
     opens = [float(x["open"]) for x in candles]
@@ -91,9 +103,10 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     ema_now, ema_prev, atr_val = calculate_ema_and_atr(highs, lows, closes, period=8)
     dem5 = calculate_demarker(highs, lows, period=5)
     dem3 = calculate_demarker(highs, lows, period=3)
+    cci6 = calculate_cci(highs, lows, closes, period=6)
 
-    if ema_now is None or dem5 is None or dem3 is None or atr_val <= 0:
-        return {"status": "SCAN", "price": closes[-1]}
+    if ema_now is None or dem5 is None or dem3 is None or cci6 is None or atr_val <= 0:
+        return {"status": "SCAN", "price": closes[-1], "ticks": recent_ticks[-15:]}
 
     cur_bucket = candles[-1]["time"]
 
@@ -108,14 +121,21 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    buy_cond = is_strong_push and push_down and (dem3 <= 0.26) and tick_rebound_up
-    sell_cond = is_strong_push and push_up and (dem3 >= 0.74) and tick_rebound_down
+    # Підсилення сигналу через CCI(6): екстремум <= -105 для BUY або >= +105 для SELL
+    buy_cond = is_strong_push and push_down and (dem3 <= 0.28) and (cci6 <= -105) and tick_rebound_up
+    sell_cond = is_strong_push and push_up and (dem3 >= 0.72) and (cci6 >= 105) and tick_rebound_down
+
+    # Реальний індекс синхронізації імпульсу (від 25% до 99%) для шкали Кібер-Радара
+    push_ratio = min(max_push / max(atr_val * 1.15, 1e-9), 1.0)
+    cci_ratio = min(abs(cci6) / 120.0, 1.0)
+    dem_extreme = max(1.0 - dem3, dem3)
+    sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 35 + dem_extreme * 30))))
 
     def pick_auto_exp(is_buy):
         if chosen_exp != "AUTO":
             return chosen_exp
         extreme = dem3 if is_buy else (1.0 - dem3)
-        if max_push >= (atr_val * 1.60) and extreme <= 0.14:
+        if max_push >= (atr_val * 1.60) and extreme <= 0.14 and abs(cci6) >= 145:
             return "15s"
         if cur_range >= (atr_val * 1.10) and prev_range >= (atr_val * 1.10):
             return "1m"
@@ -155,6 +175,9 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         "price": closes[-1],
         "dem5": round(dem5, 2),
         "dem3": round(dem3, 2),
+        "cci": round(cci6, 1),
+        "sync": sync_pct,
+        "ticks": recent_ticks[-15:],
         "cur_bucket": cur_bucket
     }
 
