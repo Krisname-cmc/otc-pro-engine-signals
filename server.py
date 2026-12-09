@@ -237,14 +237,15 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     }
 
 def parse_assets(raw_assets):
+    """Відбирає як звичайні біржові валютні пари/метали, так і OTC-пари"""
     result = {}
     if not isinstance(raw_assets, dict):
         return result
     for sym, item in raw_assets.items():
-        s_str = str(sym)
-        if not (isinstance(item, dict) and s_str.lower().endswith("_otc")):
+        if not isinstance(item, dict):
             continue
-        base_code = s_str[:-4].upper()
+        s_str = str(sym)
+        base_code = s_str[:-4].upper() if s_str.lower().endswith("_otc") else s_str.upper()
         if len(base_code) == 6 and base_code[:3] in FIAT_AND_METALS and base_code[3:] in FIAT_AND_METALS:
             payout = item.get("payout")
             is_avail = item.get("is_available", True)
