@@ -84,7 +84,7 @@ def calculate_cci(highs, lows, closes, period=6):
     return (tps[-1] - sma_tp) / (0.015 * mean_dev)
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Посилений детектор відкату: Поштовх ATR + DeMarker(3) + CCI(6) + АВТО-експірація"""
+    """Збалансований детектор: Поштовх ATR + (DeMarker 3 АБО CCI 6) + АВТО-експірація"""
     needed_bars = 10
     if not candles or len(candles) < needed_bars:
         return {
@@ -113,31 +113,33 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
     max_push = max(cur_range, prev_range)
-    is_strong_push = max_push >= (atr_val * 1.15)
+    is_strong_push = max_push >= (atr_val * 1.05)
 
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.0) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.05)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.0) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.05)
 
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    # Підсилення сигналу через CCI(6): екстремум <= -105 для BUY або >= +105 для SELL
-    buy_cond = is_strong_push and push_down and (dem3 <= 0.28) and (cci6 <= -105) and tick_rebound_up
-    sell_cond = is_strong_push and push_up and (dem3 >= 0.72) and (cci6 >= 105) and tick_rebound_down
+    # Сигнал спрацьовує, коли є поштовх + (пік DeMarker(3) АБО екстремум CCI(6)) + тік розвороту
+    buy_osc = (dem3 <= 0.25) or (cci6 <= -100)
+    sell_osc = (dem3 >= 0.75) or (cci6 >= 100)
 
-    # Реальний індекс синхронізації імпульсу (від 25% до 99%) для шкали Кібер-Радара
+    buy_cond = is_strong_push and push_down and buy_osc and tick_rebound_up
+    sell_cond = is_strong_push and push_up and sell_osc and tick_rebound_down
+
     push_ratio = min(max_push / max(atr_val * 1.15, 1e-9), 1.0)
-    cci_ratio = min(abs(cci6) / 120.0, 1.0)
+    cci_ratio = min(abs(cci6) / 110.0, 1.0)
     dem_extreme = max(1.0 - dem3, dem3)
-    sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 35 + dem_extreme * 30))))
+    sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 30 + dem_extreme * 35))))
 
     def pick_auto_exp(is_buy):
         if chosen_exp != "AUTO":
             return chosen_exp
         extreme = dem3 if is_buy else (1.0 - dem3)
-        if max_push >= (atr_val * 1.60) and extreme <= 0.14 and abs(cci6) >= 145:
+        if max_push >= (atr_val * 1.55) and extreme <= 0.14:
             return "15s"
-        if cur_range >= (atr_val * 1.10) and prev_range >= (atr_val * 1.10):
+        if cur_range >= (atr_val * 1.05) and prev_range >= (atr_val * 1.05):
             return "1m"
         return "30s"
 
