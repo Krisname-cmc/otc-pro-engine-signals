@@ -139,7 +139,9 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         if chosen_exp != "AUTO":
             return chosen_exp
         extreme = dem3 if is_buy else (1.0 - dem3)
-        if max_push >= (atr_val * 1.60) and extreme <= 0.14 and abs(cci6) >= 130:
+        if max_push >= (atr_val * 1.85) and extreme <= 0.10 and abs(cci6) >= 150:
+            return "3s"
+        if max_push >= (atr_val * 1.50) and extreme <= 0.16 and abs(cci6) >= 120:
             return "15s"
         if cur_range >= (atr_val * 1.10) and prev_range >= (atr_val * 1.10):
             return "1m"
