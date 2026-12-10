@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import statistics
 import time
@@ -32,18 +33,59 @@ STATE = {
     "assets": {},
     "candles": {"15s": {}, "1m": {}},
     "ticks": {},
+    "tick_times": {},
     "last_signals": {"15s": {}, "1m": {}},
     "connected": False
 }
 
-def calculate_ema_and_atr(highs, lows, closes, period=8):
-    if len(closes) < period + 2:
-        return None, None, None
-    k = 2 / (period + 1)
-    ema_vals = [closes[0]]
-    for p in closes[1:]:
-        ema_vals.append(p * k + ema_vals[-1] * (1 - k))
+def calculate_wma(values, period):
+    if len(values) < period:
+        return None
+    weights = list(range(1, period + 1))
+    w_sum = sum(weights)
+    return sum(v * w for v, w in zip(values[-period:], weights)) / w_sum
 
+def calculate_hma(closes, period=5):
+    """Швидка ковзна середня Халла HMA(5) для миттєвого визначення зламу напрямку"""
+    half_p = max(1, period // 2)
+    sqrt_p = max(1, int(round(math.sqrt(period))))
+    if len(closes) < period + sqrt_p + 1:
+        return None, None
+
+    raw_hma_series = []
+    for idx in range(period, len(closes) + 1):
+        sub = closes[:idx]
+        wma_half = calculate_wma(sub, half_p)
+        wma_full = calculate_wma(sub, period)
+        if wma_half is not None and wma_full is not None:
+            raw_hma_series.append(2.0 * wma_half - wma_full)
+
+    if len(raw_hma_series) < sqrt_p + 1:
+        return None, None
+
+    hma_now = calculate_wma(raw_hma_series, sqrt_p)
+    hma_prev = calculate_wma(raw_hma_series[:-1], sqrt_p)
+    return hma_now, hma_prev
+
+def calculate_rsi(closes, period=2):
+    """Ультрашвидкий RSI(2) Ларрі Коннорса для лову миттєвого виснаження"""
+    if len(closes) < period + 1:
+        return None
+    gains, losses = [], []
+    for i in range(-period, 0):
+        diff = closes[i] - closes[i - 1]
+        gains.append(diff if diff > 0 else 0.0)
+        losses.append(-diff if diff < 0 else 0.0)
+    avg_gain = statistics.mean(gains)
+    avg_loss = statistics.mean(losses)
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+def calculate_atr(highs, lows, closes, period=8):
+    if len(closes) < period + 1:
+        return None
     trs = []
     for i in range(-period, 0):
         tr = max(
@@ -52,10 +94,9 @@ def calculate_ema_and_atr(highs, lows, closes, period=8):
             abs(lows[i] - closes[i - 1])
         )
         trs.append(tr)
-    atr_val = statistics.mean(trs)
-    return ema_vals[-1], ema_vals[-3], atr_val
+    return statistics.mean(trs)
 
-def calculate_demarker(highs, lows, period=5):
+def calculate_demarker(highs, lows, period=3):
     if len(highs) < period + 2:
         return None
     de_max, de_min = [], []
@@ -64,30 +105,22 @@ def calculate_demarker(highs, lows, period=5):
         diff_l = lows[i - 1] - lows[i]
         de_max.append(diff_h if diff_h > 0 else 0.0)
         de_min.append(diff_l if diff_l > 0 else 0.0)
+    denom = sum(de_max) + sum(de_min)
+    return 0.5 if denom == 0 else (sum(de_max) / denom)
 
-    sum_max = sum(de_max)
-    sum_min = sum(de_min)
-    denom = sum_max + sum_min
-    if denom == 0:
-        return 0.5
-    return sum_max / denom
-    
 def calculate_cci(highs, lows, closes, period=6):
-    """Розрахунок швидкого осцилятора CCI(6) для лову екстремальних відхилень ціни"""
     if len(closes) < period:
         return None
     tps = [(highs[i] + lows[i] + closes[i]) / 3.0 for i in range(-period, 0)]
     sma_tp = statistics.mean(tps)
     mean_dev = statistics.mean([abs(tp - sma_tp) for tp in tps])
-    if mean_dev == 0:
-        return 0.0
-    return (tps[-1] - sma_tp) / (0.015 * mean_dev)
+    return 0.0 if mean_dev == 0 else ((tps[-1] - sma_tp) / (0.015 * mean_dev))
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Снайперський детектор (65%+): Поштовх 1.20 ATR + Справжній 10-баровий коридор + DeM(3) & CCI(6)"""
+    """Ультрашвидкий радар: RSI(2) + HMA(5) + Pin Bar + Tick Velocity + DeM(3) + CCI(6)"""
     is_otc = sym.lower().endswith("_otc")
 
-    # Якщо обрано ультракоротку експірацію (3s / 15s / 30s), звичайні біржові пари не аналізуємо
+    # Жорсткий блок: звичайні біржові пари працюють ТІЛЬКИ на AUTO або 1m
     if not is_otc and chosen_exp in ("3s", "15s", "30s"):
         return {"status": "SKIP"}
 
@@ -106,57 +139,69 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     lows = [float(x["low"]) for x in candles]
     closes = [float(x["close"]) for x in candles]
 
-    ema_now, ema_prev, atr_val = calculate_ema_and_atr(highs, lows, closes, period=8)
-    dem5 = calculate_demarker(highs, lows, period=5)
+    atr_val = calculate_atr(highs, lows, closes, period=8)
+    hma_now, hma_prev = calculate_hma(closes, period=5)
+    rsi2 = calculate_rsi(closes, period=2)
     dem3 = calculate_demarker(highs, lows, period=3)
     cci6 = calculate_cci(highs, lows, closes, period=6)
 
-    if ema_now is None or dem5 is None or dem3 is None or cci6 is None or atr_val <= 0:
+    if None in (atr_val, hma_now, hma_prev, rsi2, dem3, cci6) or atr_val <= 0:
         return {"status": "SCAN", "price": closes[-1], "ticks": recent_ticks[-15:]}
 
     cur_bucket = candles[-1]["time"]
 
-    # Захист від 3-свічкового безвідкатного потяга
+    # 1. Швидкість потоку тіків (Tick Velocity): скільки тіків прийшло за останні 4 секунди
+    t_times = STATE["tick_times"].get(sym, [])
+    now_ts = time.time()
+    tick_vel = sum(1 for t in t_times if (now_ts - t) <= 4.0)
+
+    # 2. Захист від 3-свічкового безвідкатного потяга
     three_red = (closes[-2] < opens[-2]) and (closes[-3] < opens[-3]) and (closes[-4] < opens[-4])
     three_green = (closes[-2] > opens[-2]) and (closes[-3] > opens[-3]) and (closes[-4] > opens[-4])
 
-    cur_range = highs[-1] - lows[-1]
-    prev_range = highs[-2] - lows[-2]
+    # 3. Сила поштовху та свічковий Pin Bar (тінь відмови >= 45%)
+    cur_range = max(highs[-1] - lows[-1], 1e-9)
+    prev_range = max(highs[-2] - lows[-2], 1e-9)
     max_push = max(cur_range, prev_range)
 
+    lower_wick = (min(opens[-1], closes[-1]) - lows[-1]) / cur_range
+    upper_wick = (highs[-1] - max(opens[-1], closes[-1])) / cur_range
+
+    is_pin_buy = (cur_range >= atr_val * 0.90) and (lower_wick >= 0.45)
+    is_pin_sell = (cur_range >= atr_val * 0.90) and (upper_wick >= 0.45)
+
+    is_push = max_push >= (atr_val * 1.15)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15) or is_pin_buy
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15) or is_pin_sell
+
+    # 4. Миттєвий розворот тіка + злам нахилу HMA(5)
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
+    hma_turn_up = hma_now >= hma_prev
+    hma_turn_down = hma_now <= hma_prev
 
-    # 1. Потужний поштовх (>= 1.20 ATR) + глибокий перегрів DeM(3) та CCI(6)
-    is_push = max_push >= (atr_val * 1.20)
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.15) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.20)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.15) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.20)
+    # 5. Ультрашвидкий комбо-фільтр: (RSI(2) < 8 або DeM(3) <= 0.22) + CCI(6) <= -90
+    osc_buy = ((rsi2 <= 8.0) or (dem3 <= 0.22)) and (cci6 <= -90)
+    osc_sell = ((rsi2 >= 92.0) or (dem3 >= 0.78)) and (cci6 >= 90)
 
-    spike_buy = (not three_red) and is_push and push_down and (dem3 <= 0.20) and (cci6 <= -100) and tick_rebound_up
-    spike_sell = (not three_green) and is_push and push_up and (dem3 >= 0.80) and (cci6 >= 100) and tick_rebound_down
+    buy_cond = (not three_red) and (is_push or is_pin_buy) and push_down and osc_buy and tick_rebound_up and (hma_turn_up or is_pin_buy)
+    sell_cond = (not three_green) and (is_push or is_pin_sell) and push_up and osc_sell and tick_rebound_down and (hma_turn_down or is_pin_sell)
 
-    # 2. Широкий надійний боковик (межі останніх 10 закритих свічок)
-    box_high = max(highs[-11:-1])
-    box_low = min(lows[-11:-1])
-    is_flat = abs(ema_now - ema_prev) <= (atr_val * 0.28)
+    # Розрахунок точності синхронізації (SIGNAL SYNC %)
+    rsi_score = max(100.0 - rsi2, rsi2) / 100.0
+    cci_score = min(abs(cci6) / 115.0, 1.0)
+    vel_score = min(tick_vel / 4.0, 1.0)
+    sync_pct = int(min(99, max(28, (rsi_score * 35 + cci_score * 35 + vel_score * 30))))
 
-    flat_buy = is_flat and (not three_red) and (lows[-1] <= box_low) and (dem3 <= 0.18) and (cci6 <= -105) and tick_rebound_up
-    flat_sell = is_flat and (not three_green) and (highs[-1] >= box_high) and (dem3 >= 0.82) and (cci6 >= 105) and tick_rebound_down
-
-    push_ratio = min(max_push / max(atr_val * 1.25, 1e-9), 1.0)
-    cci_ratio = min(abs(cci6) / 115.0, 1.0)
-    dem_extreme = max(1.0 - dem3, dem3)
-    sync_pct = int(min(99, max(25, (push_ratio * 30 + cci_ratio * 35 + dem_extreme * 35))))
-
-    def pick_auto_exp(is_buy, is_flat_sig):
+    def pick_auto_exp(is_buy, has_pin):
         if not is_otc:
             return "1m"
         if chosen_exp != "AUTO":
             return chosen_exp
-        extreme = dem3 if is_buy else (1.0 - dem3)
-        if max_push >= (atr_val * 1.80) and extreme <= 0.10 and abs(cci6) >= 150:
+        extreme_rsi = (rsi2 <= 4.0) if is_buy else (rsi2 >= 96.0)
+        if (max_push >= atr_val * 1.70 or has_pin) and extreme_rsi and tick_vel >= 3:
             return "3s"
-        if is_flat_sig or (max_push >= (atr_val * 1.45) and extreme <= 0.15):
+        if max_push >= atr_val * 1.35 and abs(cci6) >= 115:
             return "15s"
         return "30s"
 
@@ -164,77 +209,27 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     sig_store = STATE["last_signals"][tf_key]
 
     new_sig = None
-    if spike_buy:
-        new_sig = {"direction": "BUY", "kind": "↩️ ВІДКАТ", "rec_exp": pick_auto_exp(True, False), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif spike_sell:
-        new_sig = {"direction": "SELL", "kind": "↩️ ВІДКАТ", "rec_exp": pick_auto_exp(False, False), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif flat_buy:
-        new_sig = {"direction": "BUY", "kind": "↔️ БОКОВИК", "rec_exp": pick_auto_exp(True, True), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif flat_sell:
-        new_sig = {"direction": "SELL", "kind": "↔️ БОКОВИК", "rec_exp": pick_auto_exp(False, True), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    if buy_cond:
+        kind_tag = "📌 PIN-BAR" if is_pin_buy else "⚡ RSI2+CCI"
+        new_sig = {"direction": "BUY", "kind": kind_tag, "rec_exp": pick_auto_exp(True, is_pin_buy), "time": now_str, "bucket": cur_bucket, "ts": now_ts}
+    elif sell_cond:
+        kind_tag = "📌 PIN-BAR" if is_pin_sell else "⚡ RSI2+CCI"
+        new_sig = {"direction": "SELL", "kind": kind_tag, "rec_exp": pick_auto_exp(False, is_pin_sell), "time": now_str, "bucket": cur_bucket, "ts": now_ts}
 
     if new_sig:
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (now_ts - prev_saved.get("ts", 0) >= 11 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = new_sig
 
     return {
         "status": "READY",
         "price": closes[-1],
-        "dem5": round(dem5, 2),
         "dem3": round(dem3, 2),
         "cci": round(cci6, 1),
+        "rsi2": round(rsi2, 1),
+        "vel": tick_vel,
         "sync": sync_pct,
         "ticks": recent_ticks[-15:],
-        "cur_bucket": cur_bucket
-    }
-
-    # Рівні підтримки та опору по попередніх 10 закритих свічках
-    res_line = max(highs[-12:-2])
-    sup_line = min(lows[-12:-2])
-
-    trend_up = (closes[-2] > ema_now) and (ema_now > ema_prev)
-    trend_down = (closes[-2] < ema_now) and (ema_now < ema_prev)
-
-    tick_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
-    tick_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
-
-    # Тінь відбою на щойно закритій свічці
-    prev_range = max(highs[-2] - lows[-2], 1e-9)
-    prev_lower_wick = (min(opens[-2], closes[-2]) - lows[-2]) / prev_range
-    prev_upper_wick = (highs[-2] - max(opens[-2], closes[-2])) / prev_range
-
-    # 1. Пробій рівня за сильним трендом (ADX >= 24)
-    strong_trend_buy = trend_up and (adx_now >= 24) and (adx_now >= adx_prev) and (plus_di > minus_di) and (closes[-2] > res_line) and (closes[-1] >= opens[-1]) and tick_up
-    strong_trend_sell = trend_down and (adx_now >= 24) and (adx_now >= adx_prev) and (minus_di > plus_di) and (closes[-2] < sup_line) and (closes[-1] <= opens[-1]) and tick_down
-
-    # 2. Відбій від рівня з тінню >= 30% (ADX < 24)
-    bounce_buy = (adx_now < 24) and (not trend_down) and (lows[-2] <= sup_line) and (prev_lower_wick >= 0.30) and (closes[-1] >= opens[-1]) and tick_up
-    bounce_sell = (adx_now < 24) and (not trend_up) and (highs[-2] >= res_line) and (prev_upper_wick >= 0.30) and (closes[-1] <= opens[-1]) and tick_down
-
-    now_str = datetime.now(KYIV_TZ).strftime("%H:%M")
-    sig_store = STATE["last_signals"][tf_key]
-
-    new_sig = None
-    if strong_trend_buy:
-        new_sig = {"direction": "BUY", "kind": "📈 ТРЕНД", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif strong_trend_sell:
-        new_sig = {"direction": "SELL", "kind": "📉 ТРЕНД", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif bounce_buy:
-        new_sig = {"direction": "BUY", "kind": "🛡️ РІВЕНЬ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-    elif bounce_sell:
-        new_sig = {"direction": "SELL", "kind": "🛡️ РІВЕНЬ", "rec_exp": chosen_exp, "time": now_str, "bucket": cur_bucket, "ts": time.time()}
-
-    if new_sig:
-        prev_saved = sig_store.get(sym)
-        if not prev_saved or prev_saved.get("bucket") != cur_bucket or prev_saved.get("direction") != new_sig["direction"]:
-            sig_store[sym] = new_sig
-
-    return {
-        "status": "READY",
-        "price": closes[-1],
-        "adx": round(adx_now, 1),
-        "di_diff": round(plus_di - minus_di, 1),
         "cur_bucket": cur_bucket
     }
 
@@ -280,6 +275,7 @@ async def handle_status(request):
 
     for sym, info in STATE["assets"].items():
         is_otc = sym.lower().endswith("_otc")
+        # Якщо обрано 3s / 15s / 30s — показуємо і скануємо ТІЛЬКИ OTC-пари
         if not is_otc and chosen_exp in ("3s", "15s", "30s"):
             continue
         min_pay = 90 if is_otc else 75
@@ -325,36 +321,42 @@ async def handle_status(request):
     })
 
 def update_all_symbols_sync(api, symbols):
-    """Будує свічки 1m, 5m, 10m, 15m з живих тіків та повертає True при новому тіку"""
+    """Будує свічки 15s і 1m, записує ціну та точний час тіків (для Tick Velocity)"""
     got_fresh_tick = False
+    now_local = time.time()
     for sym in symbols:
         try:
-            ticks = api.get_realtime_ticks(sym, 500)
+            ticks = api.get_realtime_ticks(sym, 5)
             if not ticks:
                 continue
+            ts, price = ticks[-1]
+            price = float(price)
 
-            for ts, raw_price in ticks:
-                price = float(raw_price)
-                t_hist = STATE["ticks"].setdefault(sym, [])
-                if not t_hist or t_hist[-1] != price:
-                    t_hist.append(price)
+            t_hist = STATE["ticks"].setdefault(sym, [])
+            if not t_hist or t_hist[-1] != price:
+                t_hist.append(price)
+                got_fresh_tick = True
+                if len(t_hist) > 15:
+                    STATE["ticks"][sym] = t_hist[-15:]
+
+                tt_hist = STATE["tick_times"].setdefault(sym, [])
+                tt_hist.append(now_local)
+                if len(tt_hist) > 20:
+                    STATE["tick_times"][sym] = tt_hist[-20:]
+
+            for tf_key, sec in TF_SECONDS.items():
+                bucket = int(ts // sec) * sec
+                hist = STATE["candles"][tf_key].setdefault(sym, [])
+                if not hist or hist[-1]["time"] < bucket:
+                    hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
                     got_fresh_tick = True
-                    if len(t_hist) > 15:
-                        STATE["ticks"][sym] = t_hist[-15:]
-
-                for tf_key, sec in TF_SECONDS.items():
-                    bucket = int(ts // sec) * sec
-                    hist = STATE["candles"][tf_key].setdefault(sym, [])
-                    if not hist or hist[-1]["time"] < bucket:
-                        hist.append({"time": bucket, "open": price, "high": price, "low": price, "close": price})
-                        got_fresh_tick = True
-                        if len(hist) > 40:
-                            STATE["candles"][tf_key][sym] = hist[-40:]
-                    else:
-                        cur = hist[-1]
-                        cur["high"] = max(cur["high"], price)
-                        cur["low"] = min(cur["low"], price)
-                        cur["close"] = price
+                    if len(hist) > 40:
+                        STATE["candles"][tf_key][sym] = hist[-40:]
+                else:
+                    cur = hist[-1]
+                    cur["high"] = max(cur["high"], price)
+                    cur["low"] = min(cur["low"], price)
+                    cur["close"] = price
         except Exception:
             continue
     return got_fresh_tick
@@ -364,7 +366,6 @@ async def market_worker():
     subscribed_set = set()
 
     while True:
-        # Перезапуск контейнера тільки якщо потік повністю мертвий понад 5 хвилин
         if time.time() - last_tick_ts > 300:
             logging.error("WATCHDOG: NO TICKS FOR 300s — AUTO-RESTARTING CONTAINER")
             os._exit(1)
@@ -387,7 +388,7 @@ async def market_worker():
                     STATE["connected"] = True
                     subscribed_set = set()
                     last_tick_ts = time.time()
-                    logging.info("CONNECTED TO POCKET OPTION (STABLE 14-BAR RADAR)")
+                    logging.info("CONNECTED TO POCKET OPTION (ULTRA-FAST RSI2 + HMA5 + PINBAR + CCI6 RADAR)")
                 else:
                     STATE["connected"] = False
                     logging.error("PO AUTH ERROR: %s", err)
@@ -407,7 +408,6 @@ async def market_worker():
         except Exception:
             pass
 
-        # Підписуємося тільки на пари 90%+, щоб не перевантажувати SSL-буфер брокера
         active_syms = sorted([
             s for s, info in STATE["assets"].items()
             if info.get("is_open") and info.get("payout", 0) >= (90 if s.lower().endswith("_otc") else 75)
@@ -426,16 +426,6 @@ async def market_worker():
                 except Exception:
                     pass
 
-        # Підписуємося СУВОРО ОДИН РАЗ на кожну нову 90%+ пару (без перевантаження SSL!)
-        for sym in active_syms:
-            if sym not in subscribed_set:
-                try:
-                    await asyncio.wait_for(asyncio.to_thread(api.subscribe, sym, 60), timeout=4.0)
-                    subscribed_set.add(sym)
-                    await asyncio.sleep(0.2)
-                except Exception:
-                    pass
-
         try:
             got_tick = await asyncio.wait_for(
                 asyncio.to_thread(update_all_symbols_sync, api, active_syms),
@@ -451,7 +441,7 @@ async def market_worker():
             STATE["connected"] = False
             continue
 
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(0.5)
 
 async def on_startup(app):
     app["worker"] = asyncio.create_task(market_worker())
@@ -465,7 +455,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logging.info("CLEAN 14-BAR ADX RADAR RUNNING ON PORT %s", PORT)
+    logging.info("ULTRA-FAST RADAR RUNNING ON PORT %s", PORT)
     while True:
         await asyncio.sleep(3600)
 
