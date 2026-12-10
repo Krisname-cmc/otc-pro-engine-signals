@@ -135,7 +135,11 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     dem_extreme = max(1.0 - dem3, dem3)
     sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 30 + dem_extreme * 35))))
 
-    def pick_auto_exp(is_buy):
+    sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 30 + dem_extreme * 35))))
+
+    def pick_auto_exp(is_buy, is_flat_sig=False):
+        if not sym.lower().endswith("_otc"):
+            return "1m"
         if chosen_exp != "AUTO":
             return chosen_exp
         extreme = dem3 if is_buy else (1.0 - dem3)
@@ -143,8 +147,6 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             return "3s"
         if max_push >= (atr_val * 1.50) and extreme <= 0.16 and abs(cci6) >= 120:
             return "15s"
-        if cur_range >= (atr_val * 1.10) and prev_range >= (atr_val * 1.10):
-            return "1m"
         return "30s"
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
