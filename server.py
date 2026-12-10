@@ -116,6 +116,33 @@ def calculate_cci(highs, lows, closes, period=6):
     mean_dev = statistics.mean([abs(tp - sma_tp) for tp in tps])
     return 0.0 if mean_dev == 0 else ((tps[-1] - sma_tp) / (0.015 * mean_dev))
 
+def calculate_macd(closes, fast=6, slow=13, signal=4):
+    """Швидкий MACD(6,13,4) для відображення гістограми імпульсу в реальному часі"""
+    if len(closes) < slow + signal:
+        return None
+    k_fast = 2.0 / (fast + 1)
+    k_slow = 2.0 / (slow + 1)
+    k_sig = 2.0 / (signal + 1)
+
+    ema_f = closes[0]
+    ema_s = closes[0]
+    macd_series = []
+
+    for p in closes[1:]:
+        ema_f = p * k_fast + ema_f * (1.0 - k_fast)
+        ema_s = p * k_slow + ema_s * (1.0 - k_slow)
+        macd_series.append(ema_f - ema_s)
+
+    if len(macd_series) < signal:
+        return None
+
+    sig_val = macd_series[0]
+    for m in macd_series[1:]:
+        sig_val = m * k_sig + sig_val * (1.0 - k_sig)
+
+    hist = macd_series[-1] - sig_val
+    return round(hist * 100000, 1)
+
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     """Збалансований ультрашвидкий радар: RSI(2) + HMA(5) + Pin Bar + DeM(3) + CCI(6)"""
     is_otc = sym.lower().endswith("_otc")
@@ -143,6 +170,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     rsi2 = calculate_rsi(closes, period=2)
     dem3 = calculate_demarker(highs, lows, period=3)
     cci6 = calculate_cci(highs, lows, closes, period=6)
+    macd_val = calculate_macd(closes, fast=6, slow=13, signal=4)
 
     if None in (atr_val, hma_now, hma_prev, rsi2, dem3, cci6) or atr_val <= 0:
         return {"status": "SCAN", "price": closes[-1], "ticks": recent_ticks[-15:]}
@@ -223,6 +251,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
         "dem3": round(dem3, 2),
         "cci": round(cci6, 1),
         "rsi2": round(rsi2, 1),
+        "macd": macd_val,
         "vel": tick_vel,
         "sync": sync_pct,
         "ticks": recent_ticks[-15:],
