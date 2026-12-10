@@ -117,10 +117,9 @@ def calculate_cci(highs, lows, closes, period=6):
     return 0.0 if mean_dev == 0 else ((tps[-1] - sma_tp) / (0.015 * mean_dev))
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Ультрашвидкий радар: RSI(2) + HMA(5) + Pin Bar + Tick Velocity + DeM(3) + CCI(6)"""
+    """Збалансований ультрашвидкий радар: RSI(2) + HMA(5) + Pin Bar + DeM(3) + CCI(6)"""
     is_otc = sym.lower().endswith("_otc")
 
-    # Жорсткий блок: звичайні біржові пари працюють ТІЛЬКИ на AUTO або 1m
     if not is_otc and chosen_exp in ("3s", "15s", "30s"):
         return {"status": "SKIP"}
 
@@ -150,16 +149,13 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     cur_bucket = candles[-1]["time"]
 
-    # 1. Швидкість потоку тіків (Tick Velocity): скільки тіків прийшло за останні 4 секунди
     t_times = STATE["tick_times"].get(sym, [])
     now_ts = time.time()
     tick_vel = sum(1 for t in t_times if (now_ts - t) <= 4.0)
 
-    # 2. Захист від 3-свічкового безвідкатного потяга
     three_red = (closes[-2] < opens[-2]) and (closes[-3] < opens[-3]) and (closes[-4] < opens[-4])
     three_green = (closes[-2] > opens[-2]) and (closes[-3] > opens[-3]) and (closes[-4] > opens[-4])
 
-    # 3. Сила поштовху та свічковий Pin Bar (тінь відмови >= 45%)
     cur_range = max(highs[-1] - lows[-1], 1e-9)
     prev_range = max(highs[-2] - lows[-2], 1e-9)
     max_push = max(cur_range, prev_range)
@@ -167,29 +163,29 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
     lower_wick = (min(opens[-1], closes[-1]) - lows[-1]) / cur_range
     upper_wick = (highs[-1] - max(opens[-1], closes[-1])) / cur_range
 
-    is_pin_buy = (cur_range >= atr_val * 0.90) and (lower_wick >= 0.45)
-    is_pin_sell = (cur_range >= atr_val * 0.90) and (upper_wick >= 0.45)
+    # 1. Свічковий Pin Bar (тінь відмови >= 38% на свічці від 0.75 ATR)
+    is_pin_buy = (cur_range >= atr_val * 0.75) and (lower_wick >= 0.38) and (dem3 <= 0.35)
+    is_pin_sell = (cur_range >= atr_val * 0.75) and (upper_wick >= 0.38) and (dem3 >= 0.65)
 
-    is_push = max_push >= (atr_val * 1.15)
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15) or is_pin_buy
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15) or is_pin_sell
+    # 2. Імпульсний поштовх (>= 0.95 ATR) + осцилятори (RSI 2 / DeM 3 + CCI 6)
+    is_push = max_push >= (atr_val * 0.95)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 0.90) or (closes[-2] < opens[-2] and prev_range >= atr_val * 0.95)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 0.90) or (closes[-2] > opens[-2] and prev_range >= atr_val * 0.95)
 
-    # 4. Миттєвий розворот тіка + злам нахилу HMA(5)
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
-    hma_turn_up = hma_now >= hma_prev
-    hma_turn_down = hma_now <= hma_prev
 
-    # 5. Ультрашвидкий комбо-фільтр: (RSI(2) < 8 або DeM(3) <= 0.22) + CCI(6) <= -90
-    osc_buy = ((rsi2 <= 8.0) or (dem3 <= 0.22)) and (cci6 <= -90)
-    osc_sell = ((rsi2 >= 92.0) or (dem3 >= 0.78)) and (cci6 >= 90)
+    osc_buy = ((rsi2 <= 15.0) or (dem3 <= 0.26)) and (cci6 <= -70)
+    osc_sell = ((rsi2 >= 85.0) or (dem3 >= 0.74)) and (cci6 >= 70)
 
-    buy_cond = (not three_red) and (is_push or is_pin_buy) and push_down and osc_buy and tick_rebound_up and (hma_turn_up or is_pin_buy)
-    sell_cond = (not three_green) and (is_push or is_pin_sell) and push_up and osc_sell and tick_rebound_down and (hma_turn_down or is_pin_sell)
+    imp_buy = (not three_red) and is_push and push_down and osc_buy and tick_rebound_up
+    imp_sell = (not three_green) and is_push and push_up and osc_sell and tick_rebound_down
 
-    # Розрахунок точності синхронізації (SIGNAL SYNC %)
+    buy_cond = (imp_buy or (not three_red and is_pin_buy)) and tick_rebound_up
+    sell_cond = (imp_sell or (not three_green and is_pin_sell)) and tick_rebound_down
+
     rsi_score = max(100.0 - rsi2, rsi2) / 100.0
-    cci_score = min(abs(cci6) / 115.0, 1.0)
+    cci_score = min(abs(cci6) / 100.0, 1.0)
     vel_score = min(tick_vel / 4.0, 1.0)
     sync_pct = int(min(99, max(28, (rsi_score * 35 + cci_score * 35 + vel_score * 30))))
 
@@ -198,10 +194,10 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
             return "1m"
         if chosen_exp != "AUTO":
             return chosen_exp
-        extreme_rsi = (rsi2 <= 4.0) if is_buy else (rsi2 >= 96.0)
-        if (max_push >= atr_val * 1.70 or has_pin) and extreme_rsi and tick_vel >= 3:
+        extreme_rsi = (rsi2 <= 6.0) if is_buy else (rsi2 >= 94.0)
+        if (max_push >= atr_val * 1.55 or has_pin) and extreme_rsi and tick_vel >= 2:
             return "3s"
-        if max_push >= atr_val * 1.35 and abs(cci6) >= 115:
+        if max_push >= atr_val * 1.25 and abs(cci6) >= 100:
             return "15s"
         return "30s"
 
@@ -218,7 +214,7 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     if new_sig:
         prev_saved = sig_store.get(sym)
-        if not prev_saved or (now_ts - prev_saved.get("ts", 0) >= 11 and prev_saved.get("bucket") != cur_bucket):
+        if not prev_saved or (now_ts - prev_saved.get("ts", 0) >= 10 and prev_saved.get("bucket") != cur_bucket):
             sig_store[sym] = new_sig
 
     return {
