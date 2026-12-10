@@ -84,8 +84,14 @@ def calculate_cci(highs, lows, closes, period=6):
     return (tps[-1] - sma_tp) / (0.015 * mean_dev)
 
 def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
-    """Снайперський детектор відкату: Поштовх 1.15 ATR + DeMarker(3) І CCI(6) разом + Захист від потяга"""
-    needed_bars = 10
+    """Снайперський детектор (65%+): Поштовх 1.20 ATR + Справжній 10-баровий коридор + DeM(3) & CCI(6)"""
+    is_otc = sym.lower().endswith("_otc")
+
+    # Якщо обрано ультракоротку експірацію (3s / 15s / 30s), звичайні біржові пари не аналізуємо
+    if not is_otc and chosen_exp in ("3s", "15s", "30s"):
+        return {"status": "SKIP"}
+
+    needed_bars = 12
     if not candles or len(candles) < needed_bars:
         return {
             "status": "WARMING",
@@ -110,73 +116,67 @@ def analyze_pair_tf(sym, tf_key, candles, recent_ticks, chosen_exp):
 
     cur_bucket = candles[-1]["time"]
 
-    # Захист від затяжного безвідкатного тренду (3 свічки поспіль в один бік)
+    # Захист від 3-свічкового безвідкатного потяга
     three_red = (closes[-2] < opens[-2]) and (closes[-3] < opens[-3]) and (closes[-4] < opens[-4])
     three_green = (closes[-2] > opens[-2]) and (closes[-3] > opens[-3]) and (closes[-4] > opens[-4])
 
-    # 1. Еталонний сильний поштовх (1.15 * ATR)
     cur_range = highs[-1] - lows[-1]
     prev_range = highs[-2] - lows[-2]
     max_push = max(cur_range, prev_range)
-    is_strong_push = max_push >= (atr_val * 1.15)
-
-    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.15)
-    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.10) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.15)
 
     tick_rebound_up = len(recent_ticks) >= 2 and (recent_ticks[-1] > recent_ticks[-2])
     tick_rebound_down = len(recent_ticks) >= 2 and (recent_ticks[-1] < recent_ticks[-2])
 
-    # 2. Снайперське підтвердження ОБОМА осциляторами одночасно (DeMarker 3 + CCI 6)
-    buy_cond = (not three_red) and is_strong_push and push_down and (dem3 <= 0.25) and (cci6 <= -85) and tick_rebound_up
-    sell_cond = (not three_green) and is_strong_push and push_up and (dem3 >= 0.75) and (cci6 >= 85) and tick_rebound_down
+    # 1. Потужний поштовх (>= 1.20 ATR) + глибокий перегрів DeM(3) та CCI(6)
+    is_push = max_push >= (atr_val * 1.20)
+    push_down = (closes[-1] < opens[-1] and cur_range >= atr_val * 1.15) or (closes[-2] < opens[-2] and prev_range >= atr_val * 1.20)
+    push_up = (closes[-1] > opens[-1] and cur_range >= atr_val * 1.15) or (closes[-2] > opens[-2] and prev_range >= atr_val * 1.20)
+
+    spike_buy = (not three_red) and is_push and push_down and (dem3 <= 0.20) and (cci6 <= -100) and tick_rebound_up
+    spike_sell = (not three_green) and is_push and push_up and (dem3 >= 0.80) and (cci6 >= 100) and tick_rebound_down
+
+    # 2. Широкий надійний боковик (межі останніх 10 закритих свічок)
+    box_high = max(highs[-11:-1])
+    box_low = min(lows[-11:-1])
+    is_flat = abs(ema_now - ema_prev) <= (atr_val * 0.28)
+
+    flat_buy = is_flat and (not three_red) and (lows[-1] <= box_low) and (dem3 <= 0.18) and (cci6 <= -105) and tick_rebound_up
+    flat_sell = is_flat and (not three_green) and (highs[-1] >= box_high) and (dem3 >= 0.82) and (cci6 >= 105) and tick_rebound_down
 
     push_ratio = min(max_push / max(atr_val * 1.25, 1e-9), 1.0)
-    cci_ratio = min(abs(cci6) / 110.0, 1.0)
+    cci_ratio = min(abs(cci6) / 115.0, 1.0)
     dem_extreme = max(1.0 - dem3, dem3)
-    sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 30 + dem_extreme * 35))))
+    sync_pct = int(min(99, max(25, (push_ratio * 30 + cci_ratio * 35 + dem_extreme * 35))))
 
-    sync_pct = int(min(99, max(25, (push_ratio * 35 + cci_ratio * 30 + dem_extreme * 35))))
-
-    def pick_auto_exp(is_buy, is_flat_sig=False):
-        if not sym.lower().endswith("_otc"):
+    def pick_auto_exp(is_buy, is_flat_sig):
+        if not is_otc:
             return "1m"
         if chosen_exp != "AUTO":
             return chosen_exp
         extreme = dem3 if is_buy else (1.0 - dem3)
-        if max_push >= (atr_val * 1.85) and extreme <= 0.10 and abs(cci6) >= 150:
+        if max_push >= (atr_val * 1.80) and extreme <= 0.10 and abs(cci6) >= 150:
             return "3s"
-        if max_push >= (atr_val * 1.50) and extreme <= 0.16 and abs(cci6) >= 120:
+        if is_flat_sig or (max_push >= (atr_val * 1.45) and extreme <= 0.15):
             return "15s"
         return "30s"
 
     now_str = datetime.now(KYIV_TZ).strftime("%H:%M:%S")
     sig_store = STATE["last_signals"][tf_key]
 
-    if buy_cond:
-        sig_data = {
-            "direction": "BUY",
-            "kind": "↩️ ВІДКАТ",
-            "rec_exp": pick_auto_exp(True),
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
-        prev_saved = sig_store.get(sym)
-        if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
-            sig_store[sym] = sig_data
+    new_sig = None
+    if spike_buy:
+        new_sig = {"direction": "BUY", "kind": "↩️ ВІДКАТ", "rec_exp": pick_auto_exp(True, False), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif spike_sell:
+        new_sig = {"direction": "SELL", "kind": "↩️ ВІДКАТ", "rec_exp": pick_auto_exp(False, False), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif flat_buy:
+        new_sig = {"direction": "BUY", "kind": "↔️ БОКОВИК", "rec_exp": pick_auto_exp(True, True), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
+    elif flat_sell:
+        new_sig = {"direction": "SELL", "kind": "↔️ БОКОВИК", "rec_exp": pick_auto_exp(False, True), "time": now_str, "bucket": cur_bucket, "ts": time.time()}
 
-    elif sell_cond:
-        sig_data = {
-            "direction": "SELL",
-            "kind": "↩️ ВІДКАТ",
-            "rec_exp": pick_auto_exp(False),
-            "time": now_str,
-            "bucket": cur_bucket,
-            "ts": time.time()
-        }
+    if new_sig:
         prev_saved = sig_store.get(sym)
         if not prev_saved or (time.time() - prev_saved.get("ts", 0) >= 12 and prev_saved.get("bucket") != cur_bucket):
-            sig_store[sym] = sig_data
+            sig_store[sym] = new_sig
 
     return {
         "status": "READY",
@@ -269,10 +269,10 @@ async def cors_middleware(request, handler):
     return resp
 
 async def handle_status(request):
-    tf_key = request.query.get("tf", "1m").strip()
+    tf_key = request.query.get("tf", "15s").strip()
     if tf_key not in TF_SECONDS:
-        tf_key = "1m"
-    chosen_exp = request.query.get("exp", "1m").strip() or "1m"
+        tf_key = "15s"
+    chosen_exp = request.query.get("exp", "AUTO").strip() or "AUTO"
 
     rows = []
     tf_candles_map = STATE["candles"][tf_key]
@@ -280,14 +280,21 @@ async def handle_status(request):
 
     for sym, info in STATE["assets"].items():
         is_otc = sym.lower().endswith("_otc")
+        if not is_otc and chosen_exp in ("3s", "15s", "30s"):
+            continue
         min_pay = 90 if is_otc else 75
         if info.get("is_open") and info.get("payout", 0) >= min_pay:
             c_list = tf_candles_map.get(sym, [])
             t_list = STATE["ticks"].get(sym, [])
             res = analyze_pair_tf(sym, tf_key, c_list, t_list, chosen_exp)
+            if res.get("status") == "SKIP":
+                continue
             last_sig = tf_signals_map.get(sym)
-            if last_sig and chosen_exp != "AUTO":
-                last_sig = {**last_sig, "rec_exp": chosen_exp}
+            if last_sig:
+                if not is_otc:
+                    last_sig = {**last_sig, "rec_exp": "1m"}
+                elif chosen_exp != "AUTO":
+                    last_sig = {**last_sig, "rec_exp": chosen_exp}
             is_fresh = bool(last_sig and res.get("cur_bucket") == last_sig.get("bucket"))
             rows.append({
                 "symbol": sym,
