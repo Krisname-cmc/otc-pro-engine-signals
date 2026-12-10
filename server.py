@@ -277,7 +277,9 @@ async def handle_status(request):
     tf_signals_map = STATE["last_signals"][tf_key]
 
     for sym, info in STATE["assets"].items():
-        if info.get("is_open") and info.get("payout", 0) >= 90:
+        is_otc = sym.lower().endswith("_otc")
+        min_pay = 90 if is_otc else 75
+        if info.get("is_open") and info.get("payout", 0) >= min_pay:
             c_list = tf_candles_map.get(sym, [])
             t_list = STATE["ticks"].get(sym, [])
             res = analyze_pair_tf(sym, tf_key, c_list, t_list, chosen_exp)
@@ -399,7 +401,7 @@ async def market_worker():
         # Підписуємося тільки на пари 90%+, щоб не перевантажувати SSL-буфер брокера
         active_syms = sorted([
             s for s, info in STATE["assets"].items()
-            if info.get("is_open") and info.get("payout", 0) >= 90
+            if info.get("is_open") and info.get("payout", 0) >= (90 if s.lower().endswith("_otc") else 75)
         ])
 
         if not active_syms:
